@@ -1,0 +1,460 @@
+namespace incremental_bpe.fuzz
+
+// T3 adversarial differential runner.
+//
+// A. magi_tokenizer equals tiktoken (hashes from scripts/generate_oracle.py)
+//    on every atom string up to length 4, random strings, long single pieces
+//    and every Unicode scalar in a mixed context.
+// B. Incremental equals full encode for every valid cut of every short atom
+//    string with every short append.
+// C. Seeded multi-step sessions with invalid cuts, stale revisions, capacity
+//    probes and reset (close + reopen).
+// D. Long pieces (including >= 8192 bytes) under seeded edits.
+// E. Every Unicode scalar appended to and removed from a live session.
+//
+// Usage: fuzz_runner ORACLE.bin [SEED] [SESSIONS]
+
+@derive(Show)
+struct Divergence { phase: str, detail: str }
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+priv fn concat(a: str, b: str) -> str {
+    let out = std.text.Builder.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.finish()
+}
+
+priv fn show_bytes(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len() * 2 + 8)
+    let n = std.num.min(text.len(), 96u64)
+    for i in 0..n { out.push_hex(text.byte(i).to_u64(), 2, .Lower) }
+    if text.len() > n { out.push_str("..") }
+    out.finish()
+}
+
+priv fn diverge(phase: str, text: str, what: str) -> Divergence {
+    Divergence { phase: phase.clone(), detail: "$what len=${text.len()} hex=${show_bytes(text)}" }
+}
+
+priv fn rebuild(old: [u32], patch: incremental_bpe.Patch) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(patch.keep_ids + patch.replacement_ids.len())
+    for i in 0..patch.keep_ids { out.push(old[i]) }
+    for id in patch.replacement_ids { out.push(id) }
+    out
+}
+
+// Apply one valid edit and compare text, IDs, patch and revision against a
+// full encode. Returns the new text.
+priv fn checked_edit(
+    m: magi_tokenizer.Tokenizer,
+    mut s: incremental_bpe.Session,
+    text: str,
+    remove: u64,
+    append: str,
+    phase: str,
+) -> str fails { incremental_bpe.Error, Divergence } {
+    let before = s.snapshot()?
+    let rev = s.revision()?
+    let info = s.edit_counted(m, rev, remove, append)?
+    let next = concat(text[0..text.len() - remove], append)
+    let expected = m.encode_ordinary(next)
+    let actual = s.snapshot()?
+    if actual != expected { fail diverge(phase, next, "ids differ from full encode") }
+    if info.patch.keep_ids > before.len() { fail diverge(phase, next, "keep_ids past old end") }
+    if rebuild(before, info.patch) != expected { fail diverge(phase, next, "patch rebuild differs") }
+    if info.patch.revision != rev + 1 { fail diverge(phase, next, "revision") }
+    if s.text_len()? != next.len() { fail diverge(phase, next, "text length") }
+    if !std.bytes.eq(s.text_bytes()?, std.bytes.of_str(next)) { fail diverge(phase, next, "text bytes") }
+    next
+}
+
+priv fn atom_string(atoms: [str], len: u64, index: u64) -> str {
+    let n = atoms.len()
+    let digits: [u64; 8] = [0; 8]
+    let rest = index
+    let pos = len
+    while pos > 0 {
+        pos -= 1
+        digits[pos] = rest % n
+        rest /= n
+    }
+    let out = std.text.Builder.with_capacity(len * 4)
+    for i in 0..len { out.push_str(atoms[digits[i]]) }
+    out.finish()
+}
+
+priv fn power(base: u64, exp: u64) -> u64 {
+    let v: u64 = 1
+    for _ in 0..exp { v *= base }
+    v
+}
+
+priv fn expect_hash(m: magi_tokenizer.Tokenizer, text: str, want: u64) fails { Divergence } {
+    if incremental_bpe.wire.fnv1a64(m.encode_ordinary(text)) != want {
+        fail diverge("A-oracle", text, "magi differs from tiktoken")
+    }
+}
+
+// Mirrors TEMPLATE in scripts/generate_oracle.py.
+priv fn scalar_template(c: str) -> str {
+    let out = std.text.Builder.with_capacity(c.len() * 12 + 32)
+    for part in ["a", "b ", " 1", "2 '", "s "] {
+        out.push_str(part)
+        out.push_str(c)
+    }
+    out.push_str(c)
+    for part in ["  ", "\n", "!", "\r\n"] {
+        out.push_str(part)
+        out.push_str(c)
+    }
+    out.finish()
+}
+
+priv struct Oracle {
+    atoms: Vec<str>
+    long_texts: Vec<str>
+}
+
+priv fn phase_a(m: magi_tokenizer.Tokenizer, data: [u8]) -> Oracle needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Divergence } {
+    let r = incremental_bpe.wire.Reader { data, pos: 0 }
+    if r.text(4)? != "IBOR" { fail std.Malformed { at: 0 } }
+    if r.u32()? != 1 { fail std.Malformed { at: 4 } }
+    let atom_count = r.u32()?
+    let atoms: Vec<str> = []
+    for _ in 0..atom_count {
+        let n = r.u8()?.to_u64()
+        atoms.push(r.text(n)?.clone())
+    }
+    let max_len = r.u32()?
+    let exhaustive: u64 = 0
+    for len in 0..max_len + 1 {
+        for index in 0..power(atom_count, len) {
+            let text = atom_string(atoms, len, index)
+            expect_hash(m, text, r.u64()?)?
+            exhaustive += 1
+        }
+    }
+    let random_count = r.u32()?
+    for _ in 0..random_count {
+        let n = r.u16()?
+        let text = r.text(n)?
+        expect_hash(m, text, r.u64()?)?
+    }
+    let long_count = r.u32()?
+    let long_texts: Vec<str> = []
+    for _ in 0..long_count {
+        let n = r.u32()?
+        let text = r.text(n)?
+        expect_hash(m, text, r.u64()?)?
+        long_texts.push(text.clone())
+    }
+    let scalar_count = r.u32()?
+    let seen: u64 = 0
+    for cp in 0u32..0x110000 {
+        if cp >= 0xd800 && cp <= 0xdfff { continue }
+        let c = std.text.from_scalar(cp)
+        expect_hash(m, scalar_template(c), r.u64()?)?
+        seen += 1
+    }
+    if seen != scalar_count || r.pos != data.len() { fail std.Malformed { at: r.pos } }
+    say("A magi==tiktoken: exhaustive=$exhaustive random=$random_count long=$long_count scalars=$scalar_count mismatches=0\n")?
+    Oracle { atoms, long_texts }
+}
+
+// Every valid cut of every atom string of `base_len` with every atom string up
+// to `append_len` appended.
+priv fn phase_b_shape(
+    m: magi_tokenizer.Tokenizer,
+    atoms: [str],
+    base_len: u64,
+    append_len: u64,
+) -> u64 fails { incremental_bpe.Error, Divergence } {
+    let appends: Vec<str> = []
+    for len in 0..append_len + 1 {
+        for index in 0..power(atoms.len(), len) { appends.push(atom_string(atoms, len, index)) }
+    }
+    let edits: u64 = 0
+    for index in 0..power(atoms.len(), base_len) {
+        let base = atom_string(atoms, base_len, index)
+        let old_ids = m.encode_ordinary(base)
+        for cut in 0..base.len() + 1 {
+            if !base.is_char_boundary(cut) { continue }
+            for append in appends {
+                let s = incremental_bpe.Session.open(m, base)
+                let info = s.edit_counted(m, 0, base.len() - cut, append)?
+                let next = concat(base[0..cut], append)
+                let expected = m.encode_ordinary(next)
+                if s.snapshot()? != expected { fail diverge("B-exhaustive", next, "ids differ, base=${show_bytes(base)} cut=$cut") }
+                if rebuild(old_ids, info.patch) != expected { fail diverge("B-exhaustive", next, "patch differs, base=${show_bytes(base)} cut=$cut") }
+                edits += 1
+            }
+        }
+    }
+    edits
+}
+
+priv fn random_append(mut rng: std.rand.Rng, atoms: [str]) -> str {
+    let out = std.text.Builder.with_capacity(64)
+    let kind = rng.below(20)
+    if kind == 0 { return out.finish() }
+    if kind == 1 {
+        // A repeated run: long words, punctuation and whitespace runs.
+        let atom = atoms[rng.below(atoms.len())]
+        for _ in 0..1 + rng.below(200) { out.push_str(atom) }
+        return out.finish()
+    }
+    for _ in 0..1 + rng.below(6) { out.push_str(atoms[rng.below(atoms.len())]) }
+    out.finish()
+}
+
+// A boundary at or below a random position, usually near the end.
+priv fn random_cut(mut rng: std.rand.Rng, text: str) -> u64 {
+    let len = text.len()
+    let pick = rng.below(10)
+    let cut: u64 = if pick < 3 {
+        len
+    } else if pick < 8 {
+        len - rng.below(std.num.min(len, 24u64) + 1)
+    } else {
+        rng.below(len + 1)
+    }
+    while cut > 0 && !text.is_char_boundary(cut) { cut -= 1 }
+    cut
+}
+
+priv struct Tally {
+    valid: u64
+    invalid: u64
+    stale: u64
+    capacity: u64
+    reset: u64
+}
+
+priv fn expect_unchanged(
+    s: incremental_bpe.Session,
+    rev: u64,
+    text: str,
+    ids: [u32],
+) fails { incremental_bpe.Error, Divergence } {
+    if s.revision()? != rev || s.text_len()? != text.len() || s.snapshot()? != ids ||
+        !std.bytes.eq(s.text_bytes()?, std.bytes.of_str(text)) {
+        fail diverge("C-reject", text, "state changed after rejected operation")
+    }
+}
+
+priv fn phase_c(
+    m: magi_tokenizer.Tokenizer,
+    atoms: [str],
+    seed: u64,
+    sessions: u64,
+) -> Tally fails { incremental_bpe.Error, Divergence } {
+    let rng = std.rand.seeded(seed)
+    let t = Tally { valid: 0, invalid: 0, stale: 0, capacity: 0, reset: 0 }
+    for _ in 0..sessions {
+        let text = random_append(mut rng, atoms)
+        let s = incremental_bpe.Session.open(m, text)
+        for _ in 0..40u64 {
+            // Keep sessions small enough that a full encode per step is cheap.
+            if text.len() > 3000 {
+                let cut: u64 = rng.below(300)
+                while !text.is_char_boundary(cut) { cut -= 1 }
+                text = checked_edit(m, mut s, text, text.len() - cut, "", "C-rollback")?
+                t.valid += 1
+                continue
+            }
+            let op = rng.below(100)
+            let append = random_append(mut rng, atoms)
+            let rev = s.revision()?
+            let ids = s.snapshot()?
+            if op < 4 {
+                // Past the start, or inside a multi-byte scalar.
+                let remove = text.len() + 1 + rng.below(8)
+                for cut in 1..text.len() {
+                    if !text.is_char_boundary(cut) {
+                        remove = text.len() - cut
+                        break
+                    }
+                }
+                let res = try s.edit_counted(m, rev, remove, append)
+                match res {
+                    .Err(incremental_bpe.Error.InvalidBoundary { .. }) => {}
+                    _ => fail diverge("C-invalid", text, "expected InvalidBoundary")
+                }
+                expect_unchanged(s, rev, text, ids)?
+                t.invalid += 1
+            } else if op < 8 {
+                let stale = if rev > 0 { rev - 1 } else { rev + 1 }
+                let res = try s.edit_counted(m, stale, 0, append)
+                match res {
+                    .Err(incremental_bpe.Error.StaleRevision { .. }) => {}
+                    _ => fail diverge("C-stale", text, "expected StaleRevision")
+                }
+                expect_unchanged(s, rev, text, ids)?
+                t.stale += 1
+            } else if op < 14 {
+                let remove = text.len() - random_cut(mut rng, text)
+                let res = try s.edit_bounded(m, rev, remove, append, 0)
+                match res {
+                    .Err(incremental_bpe.Error.Capacity { required }) => {
+                        expect_unchanged(s, rev, text, ids)?
+                        let short = try s.edit_bounded(m, rev, remove, append, required - 1)
+                        if short.is_ok() { fail diverge("C-capacity", text, "undersized capacity accepted") }
+                        expect_unchanged(s, rev, text, ids)?
+                        let info = s.edit_bounded(m, rev, remove, append, required)?
+                        if info.patch.replacement_ids.len() != required { fail diverge("C-capacity", text, "required was not exact") }
+                        text = concat(text[0..text.len() - remove], append)
+                        if s.snapshot()? != m.encode_ordinary(text) { fail diverge("C-capacity", text, "ids after retry") }
+                        t.capacity += 1
+                    }
+                    .Ok(info) => {
+                        if !info.patch.replacement_ids.is_empty() { fail diverge("C-capacity", text, "exceeded capacity") }
+                        text = concat(text[0..text.len() - remove], append)
+                        if s.snapshot()? != m.encode_ordinary(text) { fail diverge("C-capacity", text, "ids") }
+                        t.valid += 1
+                    }
+                    _ => fail diverge("C-capacity", text, "unexpected error")
+                }
+            } else if op < 16 {
+                s.close()
+                if s.is_open() { fail diverge("C-reset", text, "still open") }
+                let res = try s.edit_counted(m, rev, 0, append)
+                match res {
+                    .Err(incremental_bpe.Error.Closed) => {}
+                    _ => fail diverge("C-reset", text, "expected Closed")
+                }
+                text = append
+                s = incremental_bpe.Session.open(m, text)
+                if s.revision()? != 0 || s.snapshot()? != m.encode_ordinary(text) {
+                    fail diverge("C-reset", text, "bad reopen")
+                }
+                t.reset += 1
+            } else {
+                let remove = text.len() - random_cut(mut rng, text)
+                text = checked_edit(m, mut s, text, remove, append, "C-random")?
+                t.valid += 1
+            }
+        }
+    }
+    t
+}
+
+priv fn phase_d(
+    m: magi_tokenizer.Tokenizer,
+    atoms: [str],
+    long_texts: [str],
+    seed: u64,
+) -> u64 fails { incremental_bpe.Error, Divergence } {
+    let rng = std.rand.seeded(seed)
+    let edits: u64 = 0
+    for start in long_texts {
+        let text = start.clone()
+        let s = incremental_bpe.Session.open(m, text)
+        if s.snapshot()? != m.encode_ordinary(text) { fail diverge("D-open", text, "open differs") }
+        for step in 0..30u64 {
+            let remove = text.len() - random_cut(mut rng, text)
+            let append = if step % 3 == 0 && !start.is_empty() {
+                // Extend the same unit as the original piece.
+                let n: u64 = 1 + rng.below(std.num.min(start.len(), 40u64))
+                while n > 0 && !start.is_char_boundary(n) { n -= 1 }
+                start[0..n].clone()
+            } else {
+                random_append(mut rng, atoms)
+            }
+            // Do not let large removals shrink the session permanently.
+            if remove > 64 && step % 5 != 0 { remove = 0 }
+            text = checked_edit(m, mut s, text, remove, append, "D-long")?
+            edits += 1
+        }
+    }
+    edits
+}
+
+priv fn phase_e(m: magi_tokenizer.Tokenizer) -> u64 fails { incremental_bpe.Error, Divergence } {
+    let edits: u64 = 0
+    for cp in 0u32..0x110000 {
+        if cp >= 0xd800 && cp <= 0xdfff { continue }
+        let c = std.text.from_scalar(cp)
+        let text = concat("x ", c)
+        let s = incremental_bpe.Session.open(m, text)
+        text = checked_edit(m, mut s, text, 0, concat(" ", c), "E-scalar")?
+        text = checked_edit(m, mut s, text, c.len(), "b", "E-scalar")?
+        text = checked_edit(m, mut s, text, 1, concat(c, c), "E-scalar")?
+        text = checked_edit(m, mut s, text, c.len(), " \n", "E-scalar")?
+        text = checked_edit(m, mut s, text, 1, "'s", "E-scalar")?
+        edits += 5
+    }
+    edits
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 1 {
+                std.sys.Stdio.eprintln("usage: fuzz_runner ORACLE.bin [SEED] [SESSIONS]")
+                return 2
+            }
+            let seed: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 20270102 } else { 20270102 }
+            let sessions: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 100000 } else { 100000 }
+            let started = std.perf.now_ns()
+            let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+            let data = std.sys.Fs.read(args[0])?
+            let oracle = phase_a(m, data)?
+
+            let b3 = phase_b_shape(m, oracle.atoms, 3, 2)?
+            let b2 = phase_b_shape(m, oracle.atoms, 2, 2)?
+            let b1 = phase_b_shape(m, oracle.atoms, 1, 2)?
+            let b0 = phase_b_shape(m, oracle.atoms, 0, 2)?
+            let b4 = phase_b_shape(m, oracle.atoms, 4, 1)?
+            say("B exhaustive cuts: edits=${b0 + b1 + b2 + b3 + b4} (base<=3 x append<=2 atoms: ${b0 + b1 + b2 + b3}; base=4 x append<=1: $b4) mismatches=0\n")?
+
+            let t = phase_c(m, oracle.atoms, seed, sessions)?
+            say("C seeded sessions: seed=$seed sessions=$sessions valid=${t.valid} invalid_boundary=${t.invalid} stale=${t.stale} capacity=${t.capacity} reset=${t.reset} mismatches=0\n")?
+
+            let d = phase_d(m, oracle.atoms, oracle.long_texts, seed)?
+            say("D long pieces: texts=${oracle.long_texts.len()} edits=$d mismatches=0\n")?
+
+            let e = phase_e(m)?
+            say("E all scalars: edits=$e mismatches=0\n")?
+            say("TOTAL incremental edits=${b0 + b1 + b2 + b3 + b4 + t.valid + t.capacity + d + e} elapsed_s=${(std.perf.now_ns() - started) / 1000000000}\n")?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("io error at $path")
+                2
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("malformed oracle at $at")
+                3
+            }
+            incremental_bpe.Error.Closed => {
+                std.sys.Stdio.eprintln("unexpected Closed")
+                4
+            }
+            incremental_bpe.Error.StaleRevision { .. } => {
+                std.sys.Stdio.eprintln("unexpected StaleRevision")
+                4
+            }
+            incremental_bpe.Error.InvalidBoundary { remove_bytes, text_len } => {
+                std.sys.Stdio.eprintln("unexpected InvalidBoundary remove=$remove_bytes len=$text_len")
+                4
+            }
+            incremental_bpe.Error.Capacity { required } => {
+                std.sys.Stdio.eprintln("unexpected Capacity $required")
+                4
+            }
+            incremental_bpe.Error.StorageCorrupt => {
+                std.sys.Stdio.eprintln("StorageCorrupt")
+                4
+            }
+            Divergence { phase, detail } => {
+                std.sys.Stdio.eprintln("DIVERGENCE phase=$phase $detail")
+                5
+            }
+        }
+    }
+}

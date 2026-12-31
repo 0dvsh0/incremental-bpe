@@ -1,0 +1,8 @@
+Package {
+    name: "incremental_bpe"
+    version: "0.2.0"
+    entry: "incremental_bpe.compat.main"
+    caps: [.Fs, .Stdio, .Env]
+    ffi: Ffi { symbols: ["ibpe_*"] }
+    deps: [Dep { name: "magi_tokenizer", source: .Git { url: "https://github.com/magimetal/magi-tokenizer.git", tag: "blood-v0.2.1", path: "blood" } }]
+}

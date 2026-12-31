@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "magi_tokenizer"
+      url: "https://github.com/magimetal/magi-tokenizer.git"
+      version: "0.2.1"
+      ref: "refs/tags/blood-v0.2.1"
+      commit: "2639b568feac4fc8a46ac62d315b0c5e5d5a79a9"
+      hash: "blake3:72afc512515451d332cd678dac4b2d359d4e22a38b4287d22d9f546d453ea605"
+      path: "blood"
+    }
+  ]
+}

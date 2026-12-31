@@ -1,0 +1,397 @@
+namespace incremental_bpe
+
+// Adapted for incremental-bpe from magi-tokenizer. See NOTICE for credits.
+// Fast cl100k_base ordinary piece scanner and short-piece BPE over borrowed
+// MAGI4+IDX1 vocabulary and Unicode class slices. This avoids cloning the
+// 40 KiB class table and rebuilding lookup tables on every C ABI call, falling
+// back to magi_tokenizer only when a suffix contains a piece > 24 bytes that
+// misses the direct vocab table or a non-ASCII miss >= 3 bytes.
+
+priv const NONE_ID: u32 = 0xffffffff
+priv const ID_MASK: u64 = 0x3ffff
+priv const STOP_BIT: u64 = 0x8000000000000000
+priv const CL_BITS: u64 = 18
+priv const CL_VOCAB_AT: u64 = 5 + (65536 + 4096) * 4
+priv const CL_DOUBLE_BYTES: u64 = 65536 * 4
+
+pub struct VocabView {
+    pub bytes: [u8]
+    pub classes: [u8]
+    pub single: [u32]
+    pub pairs_at: u64
+    pub offsets_at: u64
+    pub data_at: u64
+    pub index_at: u64
+}
+
+pub struct PreparedVocab {
+    pub bytes: Vec<u8>
+    pub classes: Vec<u8>
+    pub single: Vec<u32>
+    pub pairs_at: u64
+    pub offsets_at: u64
+    pub data_at: u64
+    pub index_at: u64
+}
+
+pub fn PreparedVocab.build() -> Option<PreparedVocab> {
+    try {
+        let bytes = magi_tokenizer.Encoding.vocabulary_bytes(.Cl100kBase)?
+        let classes = magi_tokenizer.unicode_bytes()?
+        if classes.len() != 40320 { return Option<PreparedVocab>.None }
+        let n: u64 = 8 << CL_BITS
+        let pairs_at = CL_VOCAB_AT + n
+        let offsets_at = CL_VOCAB_AT + 3 * n
+        let data_at = offsets_at + (100256 + 1) * 4
+        if bytes.len() < data_at || !std.bytes.eq(bytes[..5], "MAGI4") {
+            return Option<PreparedVocab>.None
+        }
+        let at = data_at + std.bytes.load_u32_le(bytes, data_at - 4).to_u64()
+        let index_at = at + 4 + 256 * 4
+        let expected_len = index_at + CL_DOUBLE_BYTES + 100256
+        if bytes.len() != expected_len || !std.bytes.eq(bytes[at..at + 4], "IDX1") {
+            return Option<PreparedVocab>.None
+        }
+        let single: Vec<u32> = Vec.filled(256, NONE_ID)
+        for i in 0..256u64 {
+            single[i] = std.bytes.load_u32_le(bytes, at + 4 + i * 4)
+        }
+        Option<PreparedVocab>.Some(PreparedVocab {
+            bytes, classes, single, pairs_at, offsets_at, data_at, index_at,
+        })
+    } catch {
+        std.Malformed { .. } => Option<PreparedVocab>.None,
+    }
+}
+
+pub fn PreparedVocab.view_of(v: PreparedVocab) -> VocabView {
+    VocabView {
+        bytes: v.bytes[..],
+        classes: v.classes[..],
+        single: v.single[..],
+        pairs_at: v.pairs_at,
+        offsets_at: v.offsets_at,
+        data_at: v.data_at,
+        index_at: v.index_at,
+    }
+}
+
+@derive(Copy)
+priv struct Atom { flags: u8, end: u64 }
+
+@inline(always)
+priv fn atom_at(classes: [u8], b: [u8], i: u64) -> Atom {
+    if i == b.len() { return Atom { flags: 7, end: i } }
+    let lead = b[i].to_u64()
+    if lead < 128 { return Atom { flags: classes[lead], end: i + 1 } }
+    multibyte_at(classes, b, i, lead)
+}
+
+@inline(always)
+priv fn multibyte_at(classes: [u8], b: [u8], i: u64, lead: u64) -> Atom {
+    let second = b[i + 1].to_u64() & 63
+    let cp = ((lead & 31) << 6) | second
+    let len: u64 = 2
+    if lead >= 224 {
+        cp = ((cp & 1023) << 6) | (b[i + 2].to_u64() & 63)
+        len = 3
+        if lead >= 240 {
+            cp = ((cp & 32767) << 6) | (b[i + 3].to_u64() & 63)
+            len = 4
+        }
+    }
+    let block = classes[128 + (cp >> 8)].to_u64()
+    Atom { flags: classes[4480 + 256 * block + (cp & 255)], end: i + len }
+}
+
+priv fn contraction_ci(b: [u8], i: u64) -> u64 {
+    if i + 1 >= b.len() || b[i] != 39 { return i }
+    if b[i + 1] == 197 && i + 2 < b.len() && b[i + 2] == 191 { return i + 3 }
+    let c = b[i + 1] | 32
+    if c == 's' || c == 't' || c == 'm' || c == 'd' { return i + 2 }
+    if i + 2 < b.len() {
+        let next = b[i + 2] | 32
+        if (c == 'l' && next == 'l') || ((c == 'r' || c == 'v') && next == 'e') { return i + 3 }
+    }
+    i
+}
+
+@inline(always)
+priv fn skip_lower(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i + 16 <= b.len() && std.simd.u8x16.load_slice(b, i).in_range('a', 'z').all() {
+        i += 16
+    }
+    i
+}
+
+@inline(always)
+priv fn skip_ideographs(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i + 3 <= b.len() {
+        let prefix = std.bytes.load_u16_be(b, i)
+        if prefix < 0xe4b8 || prefix > 0xe9bf { break }
+        i += 3
+    }
+    i
+}
+
+@inline(always)
+priv fn scan_run(classes: [u8], b: [u8], start: u64, base: u8) -> u64 {
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            if (classes[c.to_u64()] & 7) != base { break }
+            i += 1
+            if base == 1 && i == start + 8 { i = skip_lower(b, i) }
+        } else {
+            let a = multibyte_at(classes, b, i, c.to_u64())
+            if (a.flags & 7) != base { break }
+            i = a.end
+            if base == 1 && i == start + 12 { i = skip_ideographs(b, i) }
+        }
+    }
+    i
+}
+
+@inline(always)
+priv fn scan_whitespace(classes: [u8], b: [u8], start: u64) -> u64 {
+    let i = start
+    let last = i
+    let newline: u64 = 0
+    while i < b.len() {
+        let a = atom_at(classes, b, i)
+        let base = a.flags & 7
+        if base == 4 { newline = a.end } else if base != 3 { break }
+        last = i
+        i = a.end
+        if i == start + 8 {
+            while i + 16 <= b.len() && std.simd.u8x16.load_slice(b, i).in_range(32, 32).all() {
+                i += 16
+                last = i - 1
+            }
+        }
+    }
+    if i == b.len() { return i }
+    if newline != 0 { return newline }
+    if last == start { i } else { last }
+}
+
+@inline(always)
+pub fn boundary_cl(classes: [u8], b: [u8], i: u64) -> u64 {
+    let a = atom_at(classes, b, i)
+    let base = a.flags & 7
+    if base == 2 {
+        let end = a.end
+        for _ in 0..2 {
+            if end == b.len() { break }
+            let c = b[end]
+            if c < 128 {
+                if c < '0' || c > '9' { break }
+                end += 1
+            } else {
+                let next = multibyte_at(classes, b, end, c.to_u64())
+                if (next.flags & 7) != 2 { break }
+                end = next.end
+            }
+        }
+        return end
+    }
+    if base == 1 { return scan_run(classes, b, a.end, 1) }
+    if base == 4 { return scan_whitespace(classes, b, i) }
+    let next = atom_at(classes, b, a.end)
+    let cend = contraction_ci(b, i)
+    if cend > i { return cend }
+    if (next.flags & 7) == 1 { return scan_run(classes, b, next.end, 1) }
+    if base != 0 && (b[i] != 32 || (next.flags & 7) != 0) { return scan_whitespace(classes, b, i) }
+    let end = scan_run(classes, b, a.end, 0)
+    while end < b.len() && (b[end] == 13 || b[end] == 10) { end += 1 }
+    end
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slot_at(key: u64, bits: u64) -> u64 {
+    (key * 0x9e3779b97f4a7c15) >> (64 - bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fingerprint(b: [u8]) -> u64 {
+    let head: u64 = 0
+    if b.len() >= 8 {
+        head = std.bytes.load_u64_le(b, 0) ^ std.bytes.load_u64_le(b, b.len() - 8) * 0xd6e8feb86659fd93
+    } else if b.len() >= 4 {
+        head = std.bytes.load_u32_le(b, 0).to_u64() |
+            (std.bytes.load_u32_le(b, b.len() - 4).to_u64() << ((b.len() - 4) * 8))
+    } else if b.len() == 3 {
+        head = std.bytes.load_u16_le(b, 0).to_u64() | (b[2].to_u64() << 16)
+    } else {
+        for c in b { head = (head << 8) | c.to_u64() }
+    }
+    head ^ (b.len() << 48)
+}
+
+@inline(always)
+priv fn vocab_tag(key: u64, len: u64) -> u64 {
+    if len <= 5 { ((key & 0xffffffffff) << 18) | (len << 58) }
+    else { (key & 0xfffffffffffc0000) | 0x8000000000000000 }
+}
+
+@inline(always)
+priv fn table_bytes(v: VocabView, id: u32) -> [u8] {
+    let i = v.offsets_at + id.to_u64() * 4
+    let a = std.bytes.load_u32_le(v.bytes, i).to_u64()
+    let b = std.bytes.load_u32_le(v.bytes, i + 4).to_u64()
+    v.bytes[v.data_at + a..v.data_at + b]
+}
+
+@inline(always)
+priv fn double_rank(v: VocabView, idx: u64) -> u32 {
+    std.bytes.load_u32_le(v.bytes, v.index_at + idx * 4)
+}
+
+@inline(always)
+priv fn table_lookup(v: VocabView, b: [u8]) -> u32 {
+    if b.len() == 1 { return v.single[b[0].to_u64()] }
+    if b.len() == 2 { return double_rank(v, b[0].to_u64() * 256 + b[1].to_u64()) }
+    let key = fingerprint(b)
+    let i = slot_at(key, CL_BITS)
+    let tag = vocab_tag(key, b.len())
+    loop {
+        let entry = std.bytes.load_u64_le(v.bytes, CL_VOCAB_AT + i * 8)
+        if entry == 0 { return NONE_ID }
+        if (entry & 0xfffffffffffc0000) == tag {
+            let id = (entry & ID_MASK).to_u32()
+            if b.len() <= 5 || std.bytes.eq(table_bytes(v, id), b) { return id }
+        }
+        i = (i + 1) & ((1 << CL_BITS) - 1)
+    }
+}
+
+@inline(always)
+priv fn pair_rank(v: VocabView, left: u32, right: u32) -> u32 {
+    let key = (left.to_u64() << 18) | right.to_u64()
+    let i = slot_at(key, CL_BITS + 1)
+    loop {
+        let entry = std.bytes.load_u64_le(v.bytes, v.pairs_at + i * 8)
+        if (entry & 0x7fffffffffffffff) >> 18 == key {
+            return if entry == 0 { NONE_ID } else { (entry & ID_MASK).to_u32() }
+        }
+        if (std.u64.wrapping_sub(entry, 1) & STOP_BIT) != 0 { return NONE_ID }
+        i = (i + 1) & ((2 << CL_BITS) - 1)
+    }
+}
+
+@inline(always)
+priv fn premerged(bytes: [u8], b: [u8], i: u64) -> (u32, u64) {
+    let lead = b[i]
+    if lead < 194 || lead >= 240 || (i > 0 && (b[i - 1] & 192) != 128) { return (NONE_ID, 1) }
+    let len: u64 = if lead < 224 { 2 } else { 3 }
+    let next = i + len
+    if next > b.len() || (next < b.len() && b[next] < 192) { return (NONE_ID, 1) }
+    let second = b[i + 1].to_u64()
+    if (second & 192) != 128 { return (NONE_ID, 1) }
+    let cp = ((lead.to_u64() & 31) << 6) | (second & 63)
+    if len == 3 {
+        let third = b[i + 2].to_u64()
+        if (third & 192) != 128 { return (NONE_ID, 1) }
+        cp = (cp << 6) | (third & 63)
+        if cp < 2048 { return (NONE_ID, 1) }
+    }
+    let id = std.bytes.load_u32_le(bytes, 5 + cp * 4)
+    if id == NONE_ID { return (NONE_ID, 1) }
+    if (id & 0x40000) != 0 { return (id & 0x3ffff, 2) }
+    if next < b.len() {
+        let at = 65536 + (b[next - 1].to_u64() & 63) * 64 + (b[next].to_u64() & 63)
+        if std.bytes.load_u32_le(bytes, 5 + at * 4) < id { return (NONE_ID, 1) }
+    }
+    (id, len)
+}
+
+@inline(never)
+priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
+    let tokens: [u32; 24] = [0; 24]
+    let ranks: [u32; 24] = [0; 24]
+    let n: u64 = 0
+    let i: u64 = 0
+    let previous: u64 = 0
+    let single = true
+    while i < b.len() {
+        let x = b[i].to_u64()
+        let part: (u32, u64) = if x >= 194 { premerged(v.bytes, b, i) } else { (NONE_ID, 1) }
+        tokens[n] = if part.0 == NONE_ID { v.single[x] } else { part.0 }
+        if n > 0 {
+            ranks[n - 1] = if single && part.1 == 1 {
+                double_rank(v, previous * 256 + x)
+            } else {
+                pair_rank(v, tokens[n - 1], tokens[n])
+            }
+        }
+        single = part.1 == 1
+        previous = x
+        n += 1
+        i += part.1
+    }
+    loop {
+        let best = NONE_ID
+        let at: u64 = 0
+        for j in 0..n - 1 {
+            if ranks[j] < best {
+                best = ranks[j]
+                at = j
+            }
+        }
+        if best == NONE_ID { break }
+        tokens[at] = best
+        n -= 1
+        for j in at + 1..n {
+            tokens[j] = tokens[j + 1]
+            ranks[j] = ranks[j + 1]
+        }
+        if at > 0 { ranks[at - 1] = pair_rank(v, tokens[at - 1], best) }
+        if at + 1 < n { ranks[at] = pair_rank(v, best, tokens[at + 1]) }
+    }
+    for j in 0..n { out.push(tokens[j]) }
+}
+
+// Try to encode validated UTF-8 `sub` using only borrowed `VocabView` slices.
+// Clears and populates `ids`, `piece_starts`, `token_starts`. Returns `false` if
+// any piece cannot be handled by the short fast-path (caller falls back to
+// `magi_tokenizer` on `sub`).
+pub fn encode_suffix_fast(
+    v: VocabView,
+    sub: [u8],
+    mut ids: Vec<u32>,
+    mut piece_starts: Vec<u64>,
+    mut token_starts: Vec<u64>,
+) -> bool {
+    ids.clear()
+    piece_starts.clear()
+    token_starts.clear()
+    let pos: u64 = 0
+    while pos < sub.len() {
+        let end = boundary_cl(v.classes, sub, pos)
+        piece_starts.push(pos)
+        token_starts.push(ids.len())
+        let piece = sub[pos..end]
+        if piece.len() <= 128 {
+            let id = table_lookup(v, piece)
+            if id != NONE_ID {
+                ids.push(id)
+            } else if piece.len() == 2 {
+                ids.push(v.single[piece[0].to_u64()])
+                ids.push(v.single[piece[1].to_u64()])
+            } else if piece.len() <= 24 {
+                shifting_short(v, piece, mut ids)
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+        pos = end
+    }
+    true
+}

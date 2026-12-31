@@ -1,0 +1,390 @@
+namespace incremental_bpe.capi
+
+// C ABI, version 3, over incremental_bpe.Session.
+//
+// An engine owns one immutable vocabulary. Every session holds a
+// reference to it, so memory per session is only the session's own text, IDs
+// and piece table. Sessions stay valid after ibpe_engine_free.
+//
+// ABI v3 packs scalar outputs into `mut out_meta: [u64]` slices so both ctypes
+// and PyBlood's cp311-abi3 C extension backend bind directly without scalar
+// out-pointers. Steady-state edits run over borrowed `VocabView` slices with
+// zero 40 KiB class-table cloning and zero `Tokenizer.from_vocabulary` rebuilds,
+// falling back to `magi_tokenizer` only when a piece exceeds the short BPE path.
+
+pub const ABI_VERSION: u32 = 3
+
+pub const STATUS_OK: u32 = 0
+pub const STATUS_NEED_SPACE: u32 = 1
+pub const STATUS_UNSUPPORTED_PROFILE: u32 = 2
+pub const STATUS_INVALID_UTF8: u32 = 3
+pub const STATUS_INVALID_HANDLE: u32 = 4
+pub const STATUS_STALE_REVISION: u32 = 5
+pub const STATUS_INVALID_BOUNDARY: u32 = 6
+pub const STATUS_INTERNAL: u32 = 7
+pub const STATUS_BUSY: u32 = 8
+// The handle table (65,534 live handles) is full or an allocation was refused.
+pub const STATUS_LIMIT: u32 = 9
+
+pub const STATUS_INVALID_TOKEN: u32 = 10
+
+priv enum Vocab {
+    Cl(incremental_bpe.PreparedVocab)
+    O { bytes: Vec<u8>, classes: Vec<u8> }
+}
+
+priv fn load_vocab(is_o: bool) -> Option<Vocab> {
+    if is_o {
+        try {
+            return Option<Vocab>.Some(.O { bytes: magi_tokenizer.Encoding.vocabulary_bytes(.O200kBase)?, classes: magi_tokenizer.unicode_bytes()? })
+        } catch {
+            std.Malformed { .. } => { return Option<Vocab>.None }
+        }
+    }
+    match incremental_bpe.PreparedVocab.build() {
+        .Some(v) => Option<Vocab>.Some(.Cl(v)),
+        .None => Option<Vocab>.None,
+    }
+}
+
+priv linear struct Engine {
+    vocab: std.sync.Shared<Vocab>
+}
+
+priv linear struct AbiSession {
+    ses: incremental_bpe.Session
+    vocab: std.sync.Shared<Vocab>
+}
+
+priv fn open_session(v: Vocab, text: str) -> Option<incremental_bpe.Session> {
+    try {
+        let tok = match v {
+            .O { bytes, classes } => magi_tokenizer.Tokenizer.from_vocabulary(.O200kBase, bytes[..], classes.clone())?,
+            .Cl(cl) => {
+                if incremental_bpe.Session.open_fast(cl.view_of(), text) is .Some(ses) {
+                    return Option<incremental_bpe.Session>.Some(ses)
+                }
+                magi_tokenizer.Tokenizer.from_vocabulary(.Cl100kBase, cl.bytes[..], cl.classes.clone())?
+            }
+        }
+        Option<incremental_bpe.Session>.Some(incremental_bpe.Session.open(tok, text))
+    } catch {
+        std.Malformed { .. } => Option<incremental_bpe.Session>.None,
+    }
+}
+
+priv struct Edited {
+    status: u32
+    revision: u64
+    keep_ids: u64
+    count: u64
+    total_tokens: u64
+}
+
+priv fn refused(status: u32, count: u64) -> Edited {
+    Edited { status, revision: 0, keep_ids: 0, count, total_tokens: 0 }
+}
+
+priv fn edit_session(
+    mut ses: incremental_bpe.Session,
+    v: Vocab,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    mut replacement_out: [u32],
+) -> Edited {
+    try {
+        let res = match v {
+            .O { bytes, classes } => {
+                let tok = magi_tokenizer.Tokenizer.from_vocabulary(.O200kBase, bytes[..], classes.clone())?
+                ses.edit_into_tokenizer(tok, revision, remove_bytes, append, mut replacement_out)?
+            }
+            .Cl(cl) => match ses.edit_into_fast(cl.view_of(), revision, remove_bytes, append, mut replacement_out)? {
+                .Some(r) => r,
+                .None => {
+                    let tok = magi_tokenizer.Tokenizer.from_vocabulary(.Cl100kBase, cl.bytes[..], cl.classes.clone())?
+                    ses.edit_into_tokenizer(tok, revision, remove_bytes, append, mut replacement_out)?
+                }
+            }
+        }
+        Edited {
+            status: STATUS_OK
+            revision: res.revision
+            keep_ids: res.keep_ids
+            count: res.count
+            total_tokens: res.total_tokens
+        }
+    } catch {
+        std.Malformed { .. } => refused(STATUS_INTERNAL, 0),
+        incremental_bpe.Error.Closed => refused(STATUS_INVALID_HANDLE, 0),
+        incremental_bpe.Error.StaleRevision { .. } => refused(STATUS_STALE_REVISION, 0),
+        incremental_bpe.Error.InvalidBoundary { .. } => refused(STATUS_INVALID_BOUNDARY, 0),
+        incremental_bpe.Error.Capacity { required } => refused(STATUS_NEED_SPACE, required),
+        incremental_bpe.Error.StorageCorrupt => refused(STATUS_INTERNAL, 0),
+    }
+}
+
+// Why a lease on a session handle failed.
+priv fn session_refusal(handle: u64) -> u32 {
+    match std.hot.try_box_claim<AbiSession>(handle) {
+        .Claimed { value } => {
+            std.hot.box_put<AbiSession>(handle, move value)
+            STATUS_BUSY
+        }
+        .Busy => STATUS_BUSY,
+        .Invalid => STATUS_INVALID_HANDLE,
+    }
+}
+
+@export("ibpe_abi_version")
+pub fn ibpe_abi_version() -> u32 { ABI_VERSION }
+
+// out_meta: [engine_handle]
+@export("ibpe_engine_new")
+pub fn ibpe_engine_new(profile: [u8], mut out_meta: [u64]) -> u32 {
+    if out_meta.len() < 1 { return STATUS_NEED_SPACE }
+    let is_o = std.bytes.eq(profile, std.bytes.of_str("o200k_base"))
+    if !is_o && !std.bytes.eq(profile, std.bytes.of_str("cl100k_base")) {
+        return STATUS_UNSUPPORTED_PROFILE
+    }
+    match load_vocab(is_o) {
+        .None => STATUS_INTERNAL,
+        .Some(vocab) => {
+            let engine = Engine { vocab: std.sync.Shared.new(move vocab) }
+            match std.hot.try_box_new_shared(move engine) {
+                .Ok(handle) => {
+                    out_meta[0] = handle
+                    STATUS_OK
+                }
+                .Err(unused) => {
+                    let Engine { vocab } = unused
+                    std.sync.Shared.release(move vocab)
+                    STATUS_LIMIT
+                }
+            }
+        }
+    }
+}
+
+@export("ibpe_engine_free")
+pub fn ibpe_engine_free(engine: u64) -> u32 {
+    match std.hot.try_box_into_inner<Engine>(engine) {
+        .None => STATUS_INVALID_HANDLE,
+        .Some(state) => {
+            let Engine { vocab } = state
+            std.sync.Shared.release(move vocab)
+            STATUS_OK
+        }
+    }
+}
+
+// out_meta: [session_handle, token_count]
+@export("ibpe_open")
+pub fn ibpe_open(
+    engine: u64,
+    text: [u8],
+    mut ids_out: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 2 { return STATUS_NEED_SPACE }
+    let text_str = try {
+        std.text.from_utf8_slice(text)?
+    } catch {
+        std.Malformed { .. } => { return STATUS_INVALID_UTF8 }
+    }
+    // Hold the engine only long enough to take a vocabulary reference.
+    let vocab = match std.hot.try_box_claim<Engine>(engine) {
+        .Claimed { value } => {
+            let shared = std.sync.Shared.share(value.vocab)
+            std.hot.box_put<Engine>(engine, move value)
+            shared
+        }
+        .Busy => { return STATUS_BUSY }
+        .Invalid => { return STATUS_INVALID_HANDLE }
+    }
+    let opened = std.sync.Shared.with(vocab, |v| open_session(v, text_str))
+    match opened {
+        .None => {
+            std.sync.Shared.release(move vocab)
+            STATUS_INTERNAL
+        }
+        .Some(ses) => {
+            let needed = try ses.token_count()
+            let needed_count: u64 = needed.ok() ?? 0
+            if ids_out.len() < needed_count {
+                out_meta[1] = needed_count
+                std.sync.Shared.release(move vocab)
+                return STATUS_NEED_SPACE
+            }
+            let copied = try ses.copy_ids(mut ids_out)
+            let state = AbiSession { ses, vocab }
+            match std.hot.try_box_new_shared(move state) {
+                .Ok(handle) => {
+                    out_meta[0] = handle
+                    out_meta[1] = copied.ok() ?? 0
+                    STATUS_OK
+                }
+                .Err(unused) => {
+                    let AbiSession { ses, vocab } = unused
+                    std.sync.Shared.release(move vocab)
+                    STATUS_LIMIT
+                }
+            }
+        }
+    }
+}
+
+// out_meta: [token_count]
+@export("ibpe_snapshot")
+pub fn ibpe_snapshot(
+    handle: u64,
+    mut ids_out: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 1 { return STATUS_NEED_SPACE }
+    let capacity = ids_out.len()
+    match std.hot.try_box_claim<AbiSession>(handle) {
+        .Busy => STATUS_BUSY,
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Claimed { value } => {
+            let count_opt = (try value.ses.token_count()).ok()
+            let status = match count_opt {
+                .None => STATUS_INVALID_HANDLE,
+                .Some(count) => {
+                    out_meta[0] = count
+                    if capacity < count {
+                        STATUS_NEED_SPACE
+                    } else {
+                        let _ = try value.ses.copy_ids(mut ids_out)
+                        STATUS_OK
+                    }
+                }
+            }
+            std.hot.box_put<AbiSession>(handle, move value)
+            status
+        }
+    }
+}
+
+// out_meta: [revision]
+@export("ibpe_revision")
+pub fn ibpe_revision(handle: u64, mut out_meta: [u64]) -> u32 {
+    if out_meta.len() < 1 { return STATUS_NEED_SPACE }
+    let taken = std.hot.try_with_box<AbiSession, Option<u64>>(handle, |state| {
+        let rev = try state.ses.revision()
+        rev.ok()
+    })
+    match taken {
+        .None => session_refusal(handle),
+        .Some(.None) => STATUS_INVALID_HANDLE,
+        .Some(.Some(value)) => {
+            out_meta[0] = value
+            STATUS_OK
+        }
+    }
+}
+
+// out_meta: [revision, keep_ids, replacement_count, total_tokens]
+@export("ibpe_edit")
+pub fn ibpe_edit(
+    handle: u64,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    mut replacement_out: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 4 { return STATUS_NEED_SPACE }
+    // Validate UTF-8 without copying the slice.
+    let _ = try {
+        std.text.from_utf8_slice(append)?
+    } catch {
+        std.Malformed { .. } => { return STATUS_INVALID_UTF8 }
+    }
+    match std.hot.try_box_claim<AbiSession>(handle) {
+        .Busy => STATUS_BUSY,
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Claimed { value } => {
+            let AbiSession { ses, vocab } = value
+            let edited = std.sync.Shared.with(vocab, |v| {
+                edit_session(mut ses, v, revision, remove_bytes, append, mut replacement_out)
+            })
+            let restored = AbiSession { ses, vocab }
+            std.hot.box_put<AbiSession>(handle, move restored)
+            if edited.status == STATUS_OK {
+                out_meta[0] = edited.revision
+                out_meta[1] = edited.keep_ids
+                out_meta[2] = edited.count
+                out_meta[3] = edited.total_tokens
+            } else if edited.status == STATUS_NEED_SPACE {
+                out_meta[2] = edited.count
+            }
+            edited.status
+        }
+    }
+}
+
+@export("ibpe_compact")
+pub fn ibpe_compact(handle: u64) -> u32 {
+    match std.hot.try_box_claim<AbiSession>(handle) {
+        .Busy => STATUS_BUSY,
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Claimed { value } => {
+            let AbiSession { ses, vocab } = value
+            ses.compact()
+            let restored = AbiSession { ses, vocab }
+            std.hot.box_put<AbiSession>(handle, move restored)
+            STATUS_OK
+        }
+    }
+}
+
+@export("ibpe_close")
+pub fn ibpe_close(handle: u64) -> u32 {
+    match std.hot.try_box_into_inner<AbiSession>(handle) {
+        .None => session_refusal(handle),
+        .Some(state) => {
+            let AbiSession { ses, vocab } = state
+            std.sync.Shared.release(move vocab)
+            STATUS_OK
+        }
+    }
+}
+
+priv fn decode_ids(v: Vocab, ids: [u32]) -> Option<Vec<u8>> {
+    try {
+        let tok = match v {
+            .O { bytes, classes } => magi_tokenizer.Tokenizer.from_vocabulary(.O200kBase, bytes[..], classes.clone())?,
+            .Cl(cl) => magi_tokenizer.Tokenizer.from_vocabulary(.Cl100kBase, cl.bytes[..], cl.classes.clone())?,
+        }
+        tok.decode_bytes(ids)
+    } catch {
+        std.Malformed { .. } => Option<Vec<u8>>.None,
+    }
+}
+
+// Decode arbitrary token fragments, including incomplete UTF-8. out_meta: [byte_count]
+@export("ibpe_decode")
+pub fn ibpe_decode(engine: u64, ids: [u32], mut out: [u8], mut out_meta: [u64]) -> u32 {
+    if out_meta.len() < 1 { return STATUS_NEED_SPACE }
+    let vocab = match std.hot.try_box_claim<Engine>(engine) {
+        .Claimed { value } => {
+            let shared = std.sync.Shared.share(value.vocab)
+            std.hot.box_put<Engine>(engine, move value)
+            shared
+        }
+        .Busy => { return STATUS_BUSY }
+        .Invalid => { return STATUS_INVALID_HANDLE }
+    }
+    let decoded = std.sync.Shared.with(vocab, |v| decode_ids(v, ids))
+    std.sync.Shared.release(move vocab)
+    match decoded {
+        .None => STATUS_INVALID_TOKEN,
+        .Some(bytes) => {
+            out_meta[0] = bytes.len()
+            if out.len() < bytes.len() { return STATUS_NEED_SPACE }
+            let _ = std.slice.copy_from(mut out, bytes)
+            STATUS_OK
+        }
+    }
+}

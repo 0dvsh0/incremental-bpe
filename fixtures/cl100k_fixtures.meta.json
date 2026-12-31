@@ -1,0 +1,1244 @@
+{
+  "encoding": "cl100k_base",
+  "oracle": "tiktoken.encode_ordinary",
+  "tiktoken_version": "0.12.0",
+  "python_version": "3.14.4",
+  "count": 205,
+  "fixture_sha256": "6dd45200d025aad43c9d0cb3b5638b7f9e23637922bacec27071c33dd9bf7295",
+  "text_sha256": "066996c61b63dba33ad07b8e48f7005c7390e08259e9f9f2495fc4ed263d10ab",
+  "total_tokens": 1325,
+  "total_bytes": 3896,
+  "cases": [
+    {
+      "name": "empty",
+      "text_utf8_hex": "",
+      "token_count": 0,
+      "byte_length": 0
+    },
+    {
+      "name": "space",
+      "text_utf8_hex": "20",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "two_spaces",
+      "text_utf8_hex": "2020",
+      "token_count": 1,
+      "byte_length": 2
+    },
+    {
+      "name": "three_spaces",
+      "text_utf8_hex": "202020",
+      "token_count": 1,
+      "byte_length": 3
+    },
+    {
+      "name": "spaces_end_of_word",
+      "text_utf8_hex": "6120202062",
+      "token_count": 3,
+      "byte_length": 5
+    },
+    {
+      "name": "spaces_end",
+      "text_utf8_hex": "61202020",
+      "token_count": 2,
+      "byte_length": 4
+    },
+    {
+      "name": "spaces_before_punct",
+      "text_utf8_hex": "6120202021",
+      "token_count": 3,
+      "byte_length": 5
+    },
+    {
+      "name": "tab",
+      "text_utf8_hex": "09",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "tabs_mixed",
+      "text_utf8_hex": "092009092078",
+      "token_count": 2,
+      "byte_length": 6
+    },
+    {
+      "name": "newline",
+      "text_utf8_hex": "0a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "crlf",
+      "text_utf8_hex": "0d0a",
+      "token_count": 1,
+      "byte_length": 2
+    },
+    {
+      "name": "crlf_lines",
+      "text_utf8_hex": "6f6e650d0a74776f0d0a74687265650d0a",
+      "token_count": 6,
+      "byte_length": 17
+    },
+    {
+      "name": "lf_lines",
+      "text_utf8_hex": "6f6e650a74776f0a74687265650a",
+      "token_count": 6,
+      "byte_length": 14
+    },
+    {
+      "name": "cr_only",
+      "text_utf8_hex": "6f6e650d74776f0d",
+      "token_count": 4,
+      "byte_length": 8
+    },
+    {
+      "name": "blank_lines",
+      "text_utf8_hex": "610a0a0a620a0a",
+      "token_count": 4,
+      "byte_length": 7
+    },
+    {
+      "name": "trailing_newlines",
+      "text_utf8_hex": "68656c6c6f0a0a",
+      "token_count": 2,
+      "byte_length": 7
+    },
+    {
+      "name": "ascii_032",
+      "text_utf8_hex": "20",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_033",
+      "text_utf8_hex": "21",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_034",
+      "text_utf8_hex": "22",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_035",
+      "text_utf8_hex": "23",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_036",
+      "text_utf8_hex": "24",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_037",
+      "text_utf8_hex": "25",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_038",
+      "text_utf8_hex": "26",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_039",
+      "text_utf8_hex": "27",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_040",
+      "text_utf8_hex": "28",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_041",
+      "text_utf8_hex": "29",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_042",
+      "text_utf8_hex": "2a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_043",
+      "text_utf8_hex": "2b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_044",
+      "text_utf8_hex": "2c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_045",
+      "text_utf8_hex": "2d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_046",
+      "text_utf8_hex": "2e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_047",
+      "text_utf8_hex": "2f",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_048",
+      "text_utf8_hex": "30",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_049",
+      "text_utf8_hex": "31",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_050",
+      "text_utf8_hex": "32",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_051",
+      "text_utf8_hex": "33",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_052",
+      "text_utf8_hex": "34",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_053",
+      "text_utf8_hex": "35",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_054",
+      "text_utf8_hex": "36",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_055",
+      "text_utf8_hex": "37",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_056",
+      "text_utf8_hex": "38",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_057",
+      "text_utf8_hex": "39",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_058",
+      "text_utf8_hex": "3a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_059",
+      "text_utf8_hex": "3b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_060",
+      "text_utf8_hex": "3c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_061",
+      "text_utf8_hex": "3d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_062",
+      "text_utf8_hex": "3e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_063",
+      "text_utf8_hex": "3f",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_064",
+      "text_utf8_hex": "40",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_065",
+      "text_utf8_hex": "41",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_066",
+      "text_utf8_hex": "42",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_067",
+      "text_utf8_hex": "43",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_068",
+      "text_utf8_hex": "44",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_069",
+      "text_utf8_hex": "45",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_070",
+      "text_utf8_hex": "46",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_071",
+      "text_utf8_hex": "47",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_072",
+      "text_utf8_hex": "48",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_073",
+      "text_utf8_hex": "49",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_074",
+      "text_utf8_hex": "4a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_075",
+      "text_utf8_hex": "4b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_076",
+      "text_utf8_hex": "4c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_077",
+      "text_utf8_hex": "4d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_078",
+      "text_utf8_hex": "4e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_079",
+      "text_utf8_hex": "4f",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_080",
+      "text_utf8_hex": "50",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_081",
+      "text_utf8_hex": "51",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_082",
+      "text_utf8_hex": "52",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_083",
+      "text_utf8_hex": "53",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_084",
+      "text_utf8_hex": "54",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_085",
+      "text_utf8_hex": "55",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_086",
+      "text_utf8_hex": "56",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_087",
+      "text_utf8_hex": "57",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_088",
+      "text_utf8_hex": "58",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_089",
+      "text_utf8_hex": "59",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_090",
+      "text_utf8_hex": "5a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_091",
+      "text_utf8_hex": "5b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_092",
+      "text_utf8_hex": "5c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_093",
+      "text_utf8_hex": "5d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_094",
+      "text_utf8_hex": "5e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_095",
+      "text_utf8_hex": "5f",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_096",
+      "text_utf8_hex": "60",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_097",
+      "text_utf8_hex": "61",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_098",
+      "text_utf8_hex": "62",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_099",
+      "text_utf8_hex": "63",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_100",
+      "text_utf8_hex": "64",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_101",
+      "text_utf8_hex": "65",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_102",
+      "text_utf8_hex": "66",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_103",
+      "text_utf8_hex": "67",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_104",
+      "text_utf8_hex": "68",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_105",
+      "text_utf8_hex": "69",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_106",
+      "text_utf8_hex": "6a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_107",
+      "text_utf8_hex": "6b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_108",
+      "text_utf8_hex": "6c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_109",
+      "text_utf8_hex": "6d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_110",
+      "text_utf8_hex": "6e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_111",
+      "text_utf8_hex": "6f",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_112",
+      "text_utf8_hex": "70",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_113",
+      "text_utf8_hex": "71",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_114",
+      "text_utf8_hex": "72",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_115",
+      "text_utf8_hex": "73",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_116",
+      "text_utf8_hex": "74",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_117",
+      "text_utf8_hex": "75",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_118",
+      "text_utf8_hex": "76",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_119",
+      "text_utf8_hex": "77",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_120",
+      "text_utf8_hex": "78",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_121",
+      "text_utf8_hex": "79",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_122",
+      "text_utf8_hex": "7a",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_123",
+      "text_utf8_hex": "7b",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_124",
+      "text_utf8_hex": "7c",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_125",
+      "text_utf8_hex": "7d",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "ascii_126",
+      "text_utf8_hex": "7e",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "control_000",
+      "text_utf8_hex": "780079",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_001",
+      "text_utf8_hex": "780179",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_007",
+      "text_utf8_hex": "780779",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_008",
+      "text_utf8_hex": "780879",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_009",
+      "text_utf8_hex": "780979",
+      "token_count": 2,
+      "byte_length": 3
+    },
+    {
+      "name": "control_010",
+      "text_utf8_hex": "780a79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_011",
+      "text_utf8_hex": "780b79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_012",
+      "text_utf8_hex": "780c79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_013",
+      "text_utf8_hex": "780d79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_027",
+      "text_utf8_hex": "781b79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_031",
+      "text_utf8_hex": "781f79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "control_127",
+      "text_utf8_hex": "787f79",
+      "token_count": 3,
+      "byte_length": 3
+    },
+    {
+      "name": "contractions",
+      "text_utf8_hex": "6974277320776527726520492776652074686579276c6c2049276d20686527642069742753205745275245",
+      "token_count": 16,
+      "byte_length": 43
+    },
+    {
+      "name": "contraction_upper",
+      "text_utf8_hex": "4954275320444f4e2754205745274c4c",
+      "token_count": 7,
+      "byte_length": 16
+    },
+    {
+      "name": "apostrophe_only",
+      "text_utf8_hex": "27",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "apostrophe_word",
+      "text_utf8_hex": "726f636b20276e2720726f6c6c",
+      "token_count": 5,
+      "byte_length": 13
+    },
+    {
+      "name": "curly_apostrophe",
+      "text_utf8_hex": "6974e2809973207765e280997265",
+      "token_count": 4,
+      "byte_length": 14
+    },
+    {
+      "name": "digits",
+      "text_utf8_hex": "30313233343536373839",
+      "token_count": 4,
+      "byte_length": 10
+    },
+    {
+      "name": "number_1",
+      "text_utf8_hex": "31",
+      "token_count": 1,
+      "byte_length": 1
+    },
+    {
+      "name": "number_12",
+      "text_utf8_hex": "3132",
+      "token_count": 1,
+      "byte_length": 2
+    },
+    {
+      "name": "number_123",
+      "text_utf8_hex": "313233",
+      "token_count": 1,
+      "byte_length": 3
+    },
+    {
+      "name": "number_1234",
+      "text_utf8_hex": "31323334",
+      "token_count": 2,
+      "byte_length": 4
+    },
+    {
+      "name": "number_long",
+      "text_utf8_hex": "3132333435363738393031323334353637383930313233343536373839303132333435",
+      "token_count": 12,
+      "byte_length": 35
+    },
+    {
+      "name": "number_with_commas",
+      "text_utf8_hex": "312c3233342c3536372e3839",
+      "token_count": 7,
+      "byte_length": 12
+    },
+    {
+      "name": "version",
+      "text_utf8_hex": "76302e302e32372b323032362d31322d3330",
+      "token_count": 13,
+      "byte_length": 18
+    },
+    {
+      "name": "hex",
+      "text_utf8_hex": "30784445414442454546",
+      "token_count": 5,
+      "byte_length": 10
+    },
+    {
+      "name": "digits_letters",
+      "text_utf8_hex": "61626331323364656634353637676869",
+      "token_count": 6,
+      "byte_length": 16
+    },
+    {
+      "name": "code_rust",
+      "text_utf8_hex": "666e206d61696e2829207b0a202020207072696e746c6e21282268656c6c6f2c20776f726c6422293b0a7d0a",
+      "token_count": 12,
+      "byte_length": 44
+    },
+    {
+      "name": "code_python",
+      "text_utf8_hex": "6465662061646428613a20696e742c20623a20696e7429202d3e20696e743a0a2020202072657475726e2061202b20620a",
+      "token_count": 19,
+      "byte_length": 49
+    },
+    {
+      "name": "code_blood",
+      "text_utf8_hex": "70756220666e206d61696e2829202d3e207538207b0a202020207374642e7379732e537464696f2e77726974655f6f757428226f6b22293f0a20202020300a7d0a",
+      "token_count": 24,
+      "byte_length": 65
+    },
+    {
+      "name": "code_json",
+      "text_utf8_hex": "7b226b6579223a205b312c20322c20335d2c20226f6b223a20747275652c20226e616d65223a202276616c7565227d",
+      "token_count": 23,
+      "byte_length": 47
+    },
+    {
+      "name": "code_diff",
+      "text_utf8_hex": "64696666202d2d67697420612f7820622f780a4040202d312c32202b312c332040400a2d6f6c640a2b6e65770a",
+      "token_count": 23,
+      "byte_length": 45
+    },
+    {
+      "name": "markdown",
+      "text_utf8_hex": "23205469746c650a0a2d206974656d206f6e650a2d206974656d2074776f0a0a60636f64656020616e64202a2a626f6c642a2a2e0a",
+      "token_count": 19,
+      "byte_length": 53
+    },
+    {
+      "name": "math",
+      "text_utf8_hex": "65203d206d635e323b20612f62203d20632f643b2078203c3d2079202626207920213d207a3b",
+      "token_count": 20,
+      "byte_length": 38
+    },
+    {
+      "name": "paths",
+      "text_utf8_hex": "433a5c55736572735c6e616d655c66696c652e747874202f7573722f6c6f63616c2f62696e2f746f6f6c202e2f72656c61746976652f70617468",
+      "token_count": 16,
+      "byte_length": 58
+    },
+    {
+      "name": "url",
+      "text_utf8_hex": "68747470733a2f2f6578616d706c652e636f6d2f612f623f633d6426653d662366726167",
+      "token_count": 13,
+      "byte_length": 36
+    },
+    {
+      "name": "html",
+      "text_utf8_hex": "3c64697620636c6173733d22782220646174612d69643d2731273e746578742026616d703b206d6f72653c2f6469763e",
+      "token_count": 18,
+      "byte_length": 48
+    },
+    {
+      "name": "xml_entities",
+      "text_utf8_hex": "266c743b2667743b26616d703b2671756f743b2661706f733b",
+      "token_count": 10,
+      "byte_length": 25
+    },
+    {
+      "name": "tabs_indent",
+      "text_utf8_hex": "69662074727565207b0a096c65742078203d20313b0a09096c65742079203d20323b0a7d0a",
+      "token_count": 17,
+      "byte_length": 37
+    },
+    {
+      "name": "long_identifier",
+      "text_utf8_hex": "746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f746869735f69735f615f766572795f6c6f6e675f6964656e7469666965725f6e616d655f746861745f6b656570735f676f696e675f",
+      "token_count": 105,
+      "byte_length": 424
+    },
+    {
+      "name": "long_word",
+      "text_utf8_hex": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "token_count": 38,
+      "byte_length": 300
+    },
+    {
+      "name": "long_word_mixed",
+      "text_utf8_hex": "737570657263616c6966726167696c697374696365787069616c69646f63696f7573737570657263616c6966726167696c697374696365787069616c69646f63696f7573737570657263616c6966726167696c697374696365787069616c69646f63696f7573737570657263616c6966726167696c697374696365787069616c69646f63696f7573737570657263616c6966726167696c697374696365787069616c69646f63696f7573737570657263616c6966726167696c697374696365787069616c69646f63696f7573",
+      "token_count": 76,
+      "byte_length": 204
+    },
+    {
+      "name": "long_number",
+      "text_utf8_hex": "3939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939",
+      "token_count": 67,
+      "byte_length": 200
+    },
+    {
+      "name": "long_space_run",
+      "text_utf8_hex": "20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020",
+      "token_count": 2,
+      "byte_length": 130
+    },
+    {
+      "name": "long_newline_run",
+      "text_utf8_hex": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "token_count": 6,
+      "byte_length": 130
+    },
+    {
+      "name": "repeated_punct",
+      "text_utf8_hex": "21212121212121212121212121212121212121212121212121212121212121212121212121212121",
+      "token_count": 5,
+      "byte_length": 40
+    },
+    {
+      "name": "repeated_dots",
+      "text_utf8_hex": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+      "token_count": 2,
+      "byte_length": 40
+    },
+    {
+      "name": "repeated_dashes",
+      "text_utf8_hex": "2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d",
+      "token_count": 2,
+      "byte_length": 40
+    },
+    {
+      "name": "french",
+      "text_utf8_hex": "426f6e6a6f75722c20c3a96cc3a8766521204fc3b920657374206c61206269626c696f7468c3a87175653f",
+      "token_count": 14,
+      "byte_length": 43
+    },
+    {
+      "name": "german",
+      "text_utf8_hex": "4772c3bcc39f6520617573204dc3bc6e6368656e3a2053747261c39f652c20c3966c2c20c39c62756e672e",
+      "token_count": 15,
+      "byte_length": 43
+    },
+    {
+      "name": "spanish",
+      "text_utf8_hex": "c2bf44c3b36e646520657374c3a1206c6120657374616369c3b36e3f20c2a14d7579206269656e21",
+      "token_count": 14,
+      "byte_length": 40
+    },
+    {
+      "name": "russian",
+      "text_utf8_hex": "d09fd180d0b8d0b2d0b5d1822c20d0bcd0b8d1802120d0add182d0be20d182d0b5d181d1822e",
+      "token_count": 12,
+      "byte_length": 38
+    },
+    {
+      "name": "greek",
+      "text_utf8_hex": "ce93ceb5ceb9ceac20cf83cebfcf852c20cebacf8ccf83cebcceb521",
+      "token_count": 14,
+      "byte_length": 28
+    },
+    {
+      "name": "arabic",
+      "text_utf8_hex": "d985d8b1d8add8a8d8a720d8a8d8a7d984d8b9d8a7d984d985",
+      "token_count": 10,
+      "byte_length": 25
+    },
+    {
+      "name": "hebrew",
+      "text_utf8_hex": "d7a9d79cd795d79d20d7a2d795d79cd79d",
+      "token_count": 10,
+      "byte_length": 17
+    },
+    {
+      "name": "hindi",
+      "text_utf8_hex": "e0a4a8e0a4aee0a4b8e0a58de0a4a4e0a58720e0a4a6e0a581e0a4a8e0a4bfe0a4afe0a4be",
+      "token_count": 13,
+      "byte_length": 37
+    },
+    {
+      "name": "thai",
+      "text_utf8_hex": "e0b8aae0b8a7e0b8b1e0b8aae0b894e0b8b5e0b88ae0b8b2e0b8a7e0b982e0b8a5e0b881",
+      "token_count": 13,
+      "byte_length": 36
+    },
+    {
+      "name": "chinese",
+      "text_utf8_hex": "e4bda0e5a5bdefbc8ce4b896e7958cefbc81e8bf99e698afe4b880e4b8aae6b58be8af95e38082",
+      "token_count": 12,
+      "byte_length": 39
+    },
+    {
+      "name": "japanese",
+      "text_utf8_hex": "e38193e38293e381abe381a1e381afe4b896e7958cefbc81e697a5e69cace8aa9ee381aee38386e382ade382b9e38388e38082",
+      "token_count": 14,
+      "byte_length": 51
+    },
+    {
+      "name": "korean",
+      "text_utf8_hex": "ec9588eb8595ed9598ec84b8ec9a9420ec84b8eab38421",
+      "token_count": 10,
+      "byte_length": 23
+    },
+    {
+      "name": "mixed_cjk",
+      "text_utf8_hex": "48656c6c6f20e4b896e7958c20e38193e38293e381abe381a1e381af20ec9588eb859520d09fd180d0b8d0b2d0b5d18221",
+      "token_count": 14,
+      "byte_length": 49
+    },
+    {
+      "name": "emoji",
+      "text_utf8_hex": "48656c6c6f20f09f9880f09f9a80f09f8c8d20f09f91a9e2808df09f92bb21",
+      "token_count": 15,
+      "byte_length": 31
+    },
+    {
+      "name": "emoji_zwj_family",
+      "text_utf8_hex": "f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6",
+      "token_count": 18,
+      "byte_length": 25
+    },
+    {
+      "name": "flags",
+      "text_utf8_hex": "f09f87baf09f87b820f09f87a9f09f87aa20f09f87aff09f87b5",
+      "token_count": 18,
+      "byte_length": 26
+    },
+    {
+      "name": "skin_tones",
+      "text_utf8_hex": "f09f918df09f8fbd20f09f918bf09f8fbb",
+      "token_count": 11,
+      "byte_length": 17
+    },
+    {
+      "name": "combining_e",
+      "text_utf8_hex": "65cc81",
+      "token_count": 2,
+      "byte_length": 3
+    },
+    {
+      "name": "precomposed_e",
+      "text_utf8_hex": "c3a9",
+      "token_count": 1,
+      "byte_length": 2
+    },
+    {
+      "name": "combining_many",
+      "text_utf8_hex": "61cc80cc81cc82cc83cc84cc85cc86",
+      "token_count": 13,
+      "byte_length": 15
+    },
+    {
+      "name": "combining_word",
+      "text_utf8_hex": "63616665cc81206e61cc88697665",
+      "token_count": 7,
+      "byte_length": 14
+    },
+    {
+      "name": "decomposed_korean",
+      "text_utf8_hex": "e18492e185a1e186abe18480e185b3e186af",
+      "token_count": 18,
+      "byte_length": 18
+    },
+    {
+      "name": "mixed_combining_emoji",
+      "text_utf8_hex": "f09f91a9f09f8fbde2808df09f9a80",
+      "token_count": 11,
+      "byte_length": 15
+    },
+    {
+      "name": "special_endoftext",
+      "text_utf8_hex": "3c7c656e646f66746578747c3e",
+      "token_count": 7,
+      "byte_length": 13
+    },
+    {
+      "name": "special_fim",
+      "text_utf8_hex": "3c7c66696d5f7072656669787c3e3c7c66696d5f6d6964646c657c3e3c7c66696d5f7375666669787c3e",
+      "token_count": 19,
+      "byte_length": 42
+    },
+    {
+      "name": "special_endofprompt",
+      "text_utf8_hex": "3c7c656e646f6670726f6d70747c3e",
+      "token_count": 7,
+      "byte_length": 15
+    },
+    {
+      "name": "special_like",
+      "text_utf8_hex": "3c7c6e6f745f615f7370656369616c5f746f6b656e7c3e",
+      "token_count": 8,
+      "byte_length": 23
+    },
+    {
+      "name": "special_embedded",
+      "text_utf8_hex": "6265666f7265203c7c656e646f66746578747c3e206166746572",
+      "token_count": 8,
+      "byte_length": 26
+    },
+    {
+      "name": "special_repeated",
+      "text_utf8_hex": "3c7c656e646f66746578747c3e3c7c656e646f66746578747c3e3c7c656e646f66746578747c3e3c7c656e646f66746578747c3e3c7c656e646f66746578747c3e",
+      "token_count": 31,
+      "byte_length": 65
+    },
+    {
+      "name": "special_partial",
+      "text_utf8_hex": "3c7c656e646f66746578",
+      "token_count": 5,
+      "byte_length": 10
+    },
+    {
+      "name": "join_letters",
+      "text_utf8_hex": "48656c6c6f",
+      "token_count": 1,
+      "byte_length": 5
+    },
+    {
+      "name": "join_words",
+      "text_utf8_hex": "48656c6c6f20776f726c64",
+      "token_count": 2,
+      "byte_length": 11
+    },
+    {
+      "name": "join_space_word",
+      "text_utf8_hex": "48656c6c6f20",
+      "token_count": 2,
+      "byte_length": 6
+    },
+    {
+      "name": "join_punct",
+      "text_utf8_hex": "48656c6c6f2c20",
+      "token_count": 3,
+      "byte_length": 7
+    },
+    {
+      "name": "join_number",
+      "text_utf8_hex": "76657273696f6e203132",
+      "token_count": 3,
+      "byte_length": 10
+    },
+    {
+      "name": "join_whitespace",
+      "text_utf8_hex": "6c696e65202020",
+      "token_count": 2,
+      "byte_length": 7
+    },
+    {
+      "name": "join_newline",
+      "text_utf8_hex": "6c696e650a",
+      "token_count": 2,
+      "byte_length": 5
+    },
+    {
+      "name": "join_crlf",
+      "text_utf8_hex": "6c696e650d0a",
+      "token_count": 2,
+      "byte_length": 6
+    },
+    {
+      "name": "join_underscore",
+      "text_utf8_hex": "736e616b655f",
+      "token_count": 2,
+      "byte_length": 6
+    },
+    {
+      "name": "join_unicode_word",
+      "text_utf8_hex": "636166c3a9",
+      "token_count": 2,
+      "byte_length": 5
+    },
+    {
+      "name": "join_emoji",
+      "text_utf8_hex": "f09f9880",
+      "token_count": 2,
+      "byte_length": 4
+    },
+    {
+      "name": "join_contraction",
+      "text_utf8_hex": "697427",
+      "token_count": 2,
+      "byte_length": 3
+    },
+    {
+      "name": "join_contraction_s",
+      "text_utf8_hex": "69742773",
+      "token_count": 2,
+      "byte_length": 4
+    },
+    {
+      "name": "document_mixed",
+      "text_utf8_hex": "50726f6a656374206e6f7465730d0a3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d0d0a0d0a54686520746f6b656e697a6572206d75737420616772656520776974682074696b746f6b656e206f6e20657665727920656469742e0a4578616d706c65733a206e61c3af76652c20e4b896e7958c2c20f09f9a802c20313233343536373839302c203c7c656e646f66746578747c3e2e0a20202020696e64656e7465645f636f646528312c20322c2033290a092d20746162626564206974656d0a",
+      "token_count": 61,
+      "byte_length": 190
+    },
+    {
+      "name": "document_code",
+      "text_utf8_hex": "757365207374642e636f6c6c656374696f6e733b0a0a7075622073747275637420456e747279207b2069643a207536342c206e616d653a20737472207d0a0a70756220666e2066696e6428656e74726965733a205b456e7472795d2c2069643a2075363429202d3e204f7074696f6e3c456e7472793e207b0a20202020666f7220656e74727920696e20656e7472696573207b0a2020202020202020696620656e7472792e6964203d3d206964207b2072657475726e202e536f6d6528656e74727929207d0a202020207d0a202020202e4e6f6e650a7d0a",
+      "token_count": 61,
+      "byte_length": 216
+    },
+    {
+      "name": "document_unicode",
+      "text_utf8_hex": "c3896cc3a97068616e7420f09f909820c3a020506172697320e280942031323a33302e0ae38193e38293e381abe381a1e381afe38081e4b896e7958cefbc810ad097d0b4d180d0b0d0b2d181d182d0b2d183d0b92c20d0bcd0b8d180210a65cc8120767320c3a93b20f09f91a9e2808df09f92bb0a",
+      "token_count": 42,
+      "byte_length": 117
+    }
+  ],
+  "rights": "Synthetic inputs authored for this project; vocabulary via tiktoken (MIT)."
+}

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["pyblood==0.1.0"]
+build-backend = "pyblood.build_backend"
+
+[project]
+name = "incremental-bpe"
+version = "0.2.0"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "licenses/*"]
+description = "Stateful incremental BPE sessions for cl100k_base and o200k_base"
+requires-python = ">=3.11"
+
+[project.scripts]
+incremental-bpe = "incremental_bpe.__main__:main"
+
+[tool.pyblood]
+package = "incremental_bpe"
+module = "incremental_bpe"
+python-source = "python"
+backend = "abi3"
+rt-prefix = "ibpert"
+strip-prefix = "ibpe_"
+profile = "release"
+cpu = "generic"

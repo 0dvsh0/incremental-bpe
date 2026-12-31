@@ -1,0 +1,310 @@
+namespace incremental_bpe.bench
+
+// T1/T2/T5 workload runner over fixtures/workload_seed*.bin.
+//
+// Usage: bench_runner WORKLOAD MODE SESSION|all [STRIDE]
+//
+//   verify      incremental and slow reference sessions on identical edits;
+//               patches rebuild the same IDs and match the oracle every edit
+//   inc-patch   timed: incremental edit + apply patch to caller IDs
+//   inc-full    timed: incremental edit + materialize every ID (snapshot)
+//   full-patch  timed: full encode + common-prefix diff + apply patch
+//   full-full   timed: full encode into a fresh ID vector
+//   memory      resident bytes per open session
+//
+// Full-encode modes update their text buffer outside the timed region, so the
+// comparison favours the baseline. STRIDE times only every STRIDE-th state in
+// the full-encode modes, whose cost does not depend on edit history. One RESULT
+// line is printed per session.
+
+@derive(Show)
+struct Failure { session: str, op: u64, detail: str }
+
+priv struct Op {
+    remove: u64
+    append: str
+    tokens: u64
+    hash: u64
+}
+
+priv struct Trace {
+    name: str
+    init: str
+    init_tokens: u64
+    init_hash: u64
+    ops: Vec<Op>
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+priv fn load(data: [u8], wanted: str) -> Vec<Trace> fails { std.Malformed } {
+    let r = incremental_bpe.wire.Reader { data, pos: 0 }
+    if r.text(4)? != "IBWK" { fail std.Malformed { at: 0 } }
+    if r.u32()? != 2 { fail std.Malformed { at: 4 } }
+    let count = r.u32()?
+    let traces: Vec<Trace> = []
+    for _ in 0..count {
+        let name_len = r.u16()?
+        let name = r.text(name_len)?.clone()
+        let init_len = r.u32()?
+        let init = r.text(init_len)?.clone()
+        let init_tokens = r.u32()?
+        let init_hash = r.u64()?
+        let _max_bytes = r.u32()?
+        let op_count = r.u32()?
+        let keep = wanted == "all" || wanted == name
+        let ops: Vec<Op> = []
+        for _ in 0..op_count {
+            let remove = r.u64()?
+            let append_len = r.u32()?
+            let append = r.text(append_len)?
+            let tokens = r.u32()?
+            let hash = r.u64()?
+            if keep { ops.push(Op { remove, append: append.clone(), tokens, hash }) }
+        }
+        if keep { traces.push(Trace { name, init, init_tokens, init_hash, ops }) }
+    }
+    if r.pos != data.len() { fail std.Malformed { at: r.pos } }
+    traces
+}
+
+priv fn expect(ids: [u32], tokens: u64, hash: u64, session: str, op: u64, what: str) fails { Failure } {
+    if ids.len() != tokens || incremental_bpe.wire.id_hash(ids) != hash {
+        fail Failure { session: session.clone(), op, detail: "$what differs from oracle: tokens=${ids.len()} expected=$tokens" }
+    }
+}
+
+priv fn apply(mut caller: Vec<u32>, patch: incremental_bpe.Patch) {
+    caller.truncate(patch.keep_ids)
+    for id in patch.replacement_ids { caller.push(id) }
+}
+
+priv fn percentile(sorted: [u64], p: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let rank = (sorted.len() * p + 99) / 100
+    sorted[std.num.max(rank, 1u64) - 1]
+}
+
+priv fn latency_fields(mut lat: Vec<u64>) -> str {
+    let total: u64 = 0
+    for v in lat { total += v }
+    lat.sort()
+    let n = lat.len()
+    let mean = if n > 0 { total / n } else { 0 }
+    let top: u64 = if n > 0 { lat[n - 1] } else { 0 }
+    "n=$n p50_ns=${percentile(lat, 50)} p95_ns=${percentile(lat, 95)} p99_ns=${percentile(lat, 99)} max_ns=$top mean_ns=$mean total_ns=$total"
+}
+
+priv struct Work {
+    fallbacks: u64 = 0
+    tail: u64 = 0
+    ws: u64 = 0
+    full: u64 = 0
+    fresh: u64 = 0
+    rescanned: u64 = 0
+    boundary: u64 = 0
+    bytes_after: u64 = 0
+    replaced: u64 = 0
+}
+
+priv fn Work.add(mut w: Work, info: incremental_bpe.EditInfo, len: u64) {
+    if info.fallback { w.fallbacks += 1 }
+    match info.reason {
+        incremental_bpe.RestartReason.FreshStart => { w.fresh += 1 }
+        incremental_bpe.RestartReason.TailPiece => { w.tail += 1 }
+        incremental_bpe.RestartReason.WhitespaceRun => { w.ws += 1 }
+        incremental_bpe.RestartReason.FullRescan => { w.full += 1 }
+    }
+    w.rescanned += info.bytes_rescanned
+    w.boundary += info.boundary_bytes_read
+    w.bytes_after += len
+    w.replaced += info.patch.replacement_ids.len()
+}
+
+priv fn Work.fields(w: Work) -> str {
+    "fallbacks=${w.fallbacks} tail=${w.tail} ws=${w.ws} full_rescan=${w.full} fresh=${w.fresh} rescanned=${w.rescanned} boundary=${w.boundary} bytes_after=${w.bytes_after} replaced_ids=${w.replaced}"
+}
+
+priv fn run_verify(m: magi_tokenizer.Tokenizer, t: Trace) -> str fails { incremental_bpe.Error, Failure } {
+    let fast = incremental_bpe.Session.open(m, t.init)
+    let slow = incremental_bpe.SlowSession.open(m, t.init)
+    let fast_ids = fast.snapshot()?
+    let slow_ids = slow.snapshot()?
+    expect(fast_ids, t.init_tokens, t.init_hash, t.name, 0, "open")?
+    expect(slow_ids, t.init_tokens, t.init_hash, t.name, 0, "slow open")?
+    let work = Work {}
+    let index: u64 = 0
+    for op in t.ops {
+        index += 1
+        let info = fast.edit_counted(m, index - 1, op.remove, op.append)?
+        let slow_info = slow.edit_counted(m, index - 1, op.remove, op.append)?
+        apply(mut fast_ids, info.patch)
+        apply(mut slow_ids, slow_info.patch)
+        expect(fast_ids, op.tokens, op.hash, t.name, index, "incremental patch")?
+        if fast_ids != slow_ids { fail Failure { session: t.name.clone(), op: index, detail: "incremental and slow patches disagree" } }
+        if fast.snapshot()? != fast_ids { fail Failure { session: t.name.clone(), op: index, detail: "snapshot differs from patched IDs" } }
+        if info.patch.keep_ids > slow_info.patch.keep_ids { fail Failure { session: t.name.clone(), op: index, detail: "retained prefix exceeds the true common prefix" } }
+        work.add(info, fast.text_len()?)
+    }
+    "n=$index mismatches=0 final_tokens=${fast_ids.len()} final_bytes=${fast.text_len()?} ${work.fields()}"
+}
+
+priv fn run_incremental(m: magi_tokenizer.Tokenizer, t: Trace, patch_return: bool) -> str fails { incremental_bpe.Error, Failure } {
+    let t0 = std.perf.now_ns()
+    let s = incremental_bpe.Session.open(m, t.init)
+    let open_ns = std.perf.now_ns() - t0
+    let caller = s.snapshot()?
+    let lat: Vec<u64> = Vec.with_capacity(t.ops.len())
+    let work = Work {}
+    let index: u64 = 0
+    for op in t.ops {
+        index += 1
+        if patch_return {
+            let start = std.perf.now_ns()
+            let info = s.edit_counted(m, index - 1, op.remove, op.append)?
+            apply(mut caller, info.patch)
+            lat.push(std.perf.now_ns() - start)
+            work.add(info, s.text_len()?)
+        } else {
+            let start = std.perf.now_ns()
+            let info = s.edit_counted(m, index - 1, op.remove, op.append)?
+            let ids = s.snapshot()?
+            lat.push(std.perf.now_ns() - start)
+            work.add(info, s.text_len()?)
+            caller = ids
+        }
+        if caller.len() != op.tokens { fail Failure { session: t.name.clone(), op: index, detail: "token count" } }
+    }
+    if t.ops.len() > 0 { let last = t.ops[t.ops.len() - 1]; expect(caller, last.tokens, last.hash, t.name, index, "final")? }
+    "${latency_fields(mut lat)} open_ns=$open_ns final_tokens=${caller.len()} ${work.fields()}"
+}
+
+priv fn run_full(m: magi_tokenizer.Tokenizer, t: Trace, patch_return: bool, stride: u64) -> str fails { Failure, std.Malformed } {
+    let t0 = std.perf.now_ns()
+    let caller = m.encode_ordinary(t.init)
+    let open_ns = std.perf.now_ns() - t0
+    let text = std.bytes.Bytes.with_capacity(t.init.len() * 2)
+    text.push_str(t.init)
+    let scratch: Vec<u32> = []
+    let lat: Vec<u64> = Vec.with_capacity(t.ops.len())
+    let index: u64 = 0
+    for op in t.ops {
+        index += 1
+        text.truncate(text.len() - op.remove)
+        text.push_str(op.append)
+        if index % stride != 0 { continue }
+        let current = text.to_str()?
+        if patch_return {
+            let start = std.perf.now_ns()
+            scratch.clear()
+            m.encode_ordinary_into(current, mut scratch)
+            let common = incremental_bpe.common_prefix_len(caller, scratch)
+            let replacement = scratch.slice(common, scratch.len())
+            caller.truncate(common)
+            for id in replacement { caller.push(id) }
+            lat.push(std.perf.now_ns() - start)
+        } else {
+            let start = std.perf.now_ns()
+            let ids = m.encode_ordinary(current)
+            lat.push(std.perf.now_ns() - start)
+            caller = ids
+        }
+        if caller.len() != op.tokens { fail Failure { session: t.name.clone(), op: index, detail: "token count" } }
+    }
+    if t.ops.len() > 0 { let last = t.ops[t.ops.len() - 1]; expect(caller, last.tokens, last.hash, t.name, index, "final")? }
+    "${latency_fields(mut lat)} open_ns=$open_ns final_tokens=${caller.len()}"
+}
+
+priv fn resident_kib() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            let digits = std.text.Builder.new()
+            for i in 0..line.len() {
+                let b = line.byte(i)
+                if b >= '0' && b <= '9' { digits.push_byte(b) }
+            }
+            return std.num.parse_u64(digits.finish()) ?? 0
+        }
+    }
+    0
+}
+
+priv fn run_memory(m: magi_tokenizer.Tokenizer, t: Trace) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, incremental_bpe.Error } {
+    let count: u64 = if t.init.len() >= 1000000 { 32 } else if t.init.len() >= 60000 { 256 } else { 2000 }
+    let before = resident_kib()?
+    let sessions: Vec<incremental_bpe.Session> = Vec.with_capacity(count)
+    for _ in 0..count { sessions.push(incremental_bpe.Session.open(m, t.init)) }
+    let after = resident_kib()?
+    let tokens = sessions[0].token_count()?
+    "sessions=$count text_bytes=${t.init.len()} tokens=$tokens rss_before_kib=$before rss_after_kib=$after bytes_per_session=${(after - before) * 1024 / count}"
+}
+
+priv fn run(path: str, mode: str, wanted: str, stride: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, incremental_bpe.Error, Failure } {
+    let data = std.sys.Fs.read(path)?
+    let traces = load(data, wanted)?
+    if traces.is_empty() { fail std.Malformed { at: 0 } }
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    for t in traces {
+        let fields = match mode {
+            "verify" => run_verify(m, t)?,
+            "inc-patch" => run_incremental(m, t, true)?,
+            "inc-full" => run_incremental(m, t, false)?,
+            "full-patch" => run_full(m, t, true, stride)?,
+            "full-full" => run_full(m, t, false, stride)?,
+            "memory" => run_memory(m, t)?,
+            _ => fail std.Malformed { at: 0 },
+        }
+        say("RESULT mode=$mode session=${t.name} $fields\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: bench_runner WORKLOAD verify|inc-patch|inc-full|full-patch|full-full|memory SESSION|all [STRIDE]")
+            return 2
+        }
+        try {
+            let stride: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 1 } else { 1 }
+            run(args[0], args[1], args[2], std.num.max(stride, 1u64))?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("io error at $path")
+                2
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("malformed workload or unknown mode/session at $at")
+                3
+            }
+            incremental_bpe.Error.Closed => {
+                std.sys.Stdio.eprintln("unexpected Closed")
+                4
+            }
+            incremental_bpe.Error.StaleRevision { current, given } => {
+                std.sys.Stdio.eprintln("unexpected StaleRevision current=$current given=$given")
+                4
+            }
+            incremental_bpe.Error.InvalidBoundary { remove_bytes, text_len } => {
+                std.sys.Stdio.eprintln("unexpected InvalidBoundary remove=$remove_bytes len=$text_len")
+                4
+            }
+            incremental_bpe.Error.Capacity { required } => {
+                std.sys.Stdio.eprintln("unexpected Capacity required=$required")
+                4
+            }
+            incremental_bpe.Error.StorageCorrupt => {
+                std.sys.Stdio.eprintln("StorageCorrupt")
+                4
+            }
+            Failure { session, op, detail } => {
+                std.sys.Stdio.eprintln("MISMATCH session=$session op=$op: $detail")
+                5
+            }
+        }
+    }
+}

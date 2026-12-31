@@ -1,0 +1,553 @@
+namespace incremental_bpe
+
+// Stateful incremental cl100k_base and o200k_base tokenizer sessions over magi_tokenizer.
+//
+// A session owns its current UTF-8 text buffer, token IDs, and per-piece
+// byte/token offsets. Text is stored in a reusable std.bytes.Bytes buffer so
+// an edit truncates at the kept byte boundary and appends in place without
+// copying the unchanged prefix. Edits restart at the piece holding the last
+// kept byte (backing up over any contiguous Unicode whitespace touching the
+// edit, and to byte 0 when needed), which guarantees exact cl100k_base parity
+// in a single pass.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Closed
+    StaleRevision { current: u64, given: u64 }
+    InvalidBoundary { remove_bytes: u64, text_len: u64 }
+    // A bounded edit would need more replacement IDs than the caller allowed.
+    Capacity { required: u64 }
+    // Internal invariant guard: a session buffer must always hold UTF-8.
+    StorageCorrupt
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestartReason {
+    FreshStart
+    TailPiece
+    WhitespaceRun
+    FullRescan
+}
+
+pub struct Patch {
+    pub revision: u64
+    pub keep_ids: u64
+    pub replacement_ids: Vec<u32>
+}
+
+pub struct EditInfo {
+    pub patch: Patch
+    pub bytes_rescanned: u64
+    pub boundary_bytes_read: u64
+    pub restart_byte: u64
+    pub attempts: u64
+    pub fallback: bool
+    pub reason: RestartReason
+}
+
+pub struct Session {
+    priv buf: std.bytes.Bytes
+    priv ids: Vec<u32>
+    // piece_starts[i] is the byte offset where piece i begins.
+    // piece_token_starts[i] is the token index where piece i begins.
+    priv piece_starts: Vec<u64>
+    priv piece_token_starts: Vec<u64>
+    priv scratch_buf: std.bytes.Bytes
+    priv scratch_ids: Vec<u32>
+    priv scratch_piece_starts: Vec<u64>
+    priv scratch_token_starts: Vec<u64>
+    priv revision: u64
+    priv closed: bool
+}
+
+// Encode a suffix piece by piece into caller-owned scratch vectors.
+// magi_tokenizer's encode_ordinary is the concatenation of its per-piece BPE
+// outputs, so this matches a full encode of `sub` while producing the offsets
+// later edits need. `sub` must begin at a pre-tokenizer piece boundary for the
+// offsets to align with a full-text scan.
+priv fn encode_suffix_into(
+    m: magi_tokenizer.Tokenizer,
+    sub: str,
+    mut ids: Vec<u32>,
+    mut piece_starts: Vec<u64>,
+    mut token_starts: Vec<u64>,
+) {
+    ids.clear()
+    piece_starts.clear()
+    token_starts.clear()
+    let it = m.pieces(sub)
+    let byte_pos: u64 = 0
+    while it.next() is .Some(piece) {
+        piece_starts.push(byte_pos)
+        token_starts.push(ids.len())
+        m.encode_ordinary_into(piece, mut ids)
+        byte_pos += piece.len()
+    }
+}
+
+// Largest piece index whose start is <= pos. Requires non-empty starts and
+// starts[0] == 0.
+priv fn piece_at(starts: [u64], pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// Unicode White_Space scalars, matching the cl100k pre-tokenizer's `\s`.
+priv fn is_whitespace_scalar(cp: u32) -> bool {
+    (cp >= 9 && cp <= 13) || cp == 32 || cp == 0x85 || cp == 0xa0 ||
+        cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+        cp == 0x2028 || cp == 0x2029 || cp == 0x202f ||
+        cp == 0x205f || cp == 0x3000
+}
+
+priv fn scalar_start_before(text: [u8], end: u64) -> u64 {
+    let i = end - 1
+    while i > 0 && (text[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+priv fn decode_scalar(text: [u8], start: u64) -> u32 {
+    let b0 = text[start].to_u32()
+    if b0 < 0x80 { return b0 }
+    if b0 < 0xe0 {
+        return ((b0 & 0x1f) << 6) | (text[start + 1].to_u32() & 0x3f)
+    }
+    if b0 < 0xf0 {
+        return ((b0 & 0x0f) << 12) |
+            ((text[start + 1].to_u32() & 0x3f) << 6) |
+            (text[start + 2].to_u32() & 0x3f)
+    }
+    // No 4-byte scalar is whitespace in cl100k's pattern.
+    0x110000
+}
+
+// The scanner's whitespace lookahead can cross piece boundaries. Back the
+// restart up to the beginning of the whitespace run touching the edit so no
+// retained whitespace piece can change with the suffix.
+priv fn whitespace_run_start_before(text: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        // ASCII needs no decoding, and long runs are almost always ASCII.
+        let last = text[i - 1]
+        if last < 0x80 {
+            if last != 32 && (last < 9 || last > 13) { return i }
+            i -= 1
+        } else {
+            let start = scalar_start_before(text, i)
+            if !is_whitespace_scalar(decode_scalar(text, start)) { return i }
+            i = start
+        }
+    }
+    0
+}
+
+priv fn is_char_boundary_bytes(text: [u8], at: u64) -> bool {
+    at == 0 || at == text.len() || (text[at] & 0xc0) != 0x80
+}
+
+struct RestartChoice {
+    cand: u64
+    boundary_bytes_read: u64
+    ws_adjusted: bool
+}
+
+// Pick the last pre-tokenizer piece boundary whose preceding pieces cannot
+// depend on the edited suffix for cl100k_base.
+//
+// The scanner's only unbounded lookahead is whitespace: `\s+(?!\S)` and the
+// `\s*[\r\n]+` / whitespace-run rules scan the entire contiguous whitespace
+// run. Every other alternative (contractions, optional-prefix letter runs,
+// digit chunks, punctuation plus trailing CR/LF) ends within the piece holding
+// the last kept byte. Restarting at the piece holding that byte re-encodes all
+// affected text; when that byte is whitespace, restart at the piece holding
+// the start of the whole whitespace run touching the edit. Pieces before the
+// chosen boundary are unchanged and their piece-local BPE tokens remain valid.
+priv fn choose_restart(
+    old_text: [u8],
+    piece_starts: [u64],
+    keep_bytes: u64,
+) -> RestartChoice {
+    let cand: u64 = if keep_bytes > 0 { piece_at(piece_starts, keep_bytes - 1) } else { 0 }
+    let boundary_bytes_read: u64 = 0
+    let ws_adjusted: bool = false
+    if keep_bytes > 0 {
+        let last_start = scalar_start_before(old_text, keep_bytes)
+        if is_whitespace_scalar(decode_scalar(old_text, last_start)) {
+            let ws_start = whitespace_run_start_before(old_text, keep_bytes)
+            cand = piece_at(piece_starts, ws_start)
+            boundary_bytes_read = keep_bytes - ws_start
+            ws_adjusted = true
+        } else {
+            boundary_bytes_read = keep_bytes - last_start
+        }
+    }
+    RestartChoice { cand, boundary_bytes_read, ws_adjusted }
+}
+
+// Length of the common prefix of `a` and `b`, read without allocating.
+pub fn common_prefix_len(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+pub fn Session.open(m: magi_tokenizer.Tokenizer, text: str) -> Session {
+    let ids: Vec<u32> = Vec.with_capacity(text.len() / 3 + 4)
+    let piece_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
+    let piece_token_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
+    encode_suffix_into(m, text, mut ids, mut piece_starts, mut piece_token_starts)
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    Session {
+        buf
+        ids
+        piece_starts
+        piece_token_starts
+        scratch_buf: std.bytes.Bytes.with_capacity(256)
+        scratch_ids: Vec.with_capacity(64)
+        scratch_piece_starts: Vec.with_capacity(64)
+        scratch_token_starts: Vec.with_capacity(64)
+        revision: 0
+        closed: false
+    }
+}
+
+// Fast open over borrowed VocabView slices; returns None if any piece needs
+// magi_tokenizer fallback.
+pub fn Session.open_fast(v: VocabView, text: str) -> Option<Session> {
+    let ids: Vec<u32> = Vec.with_capacity(text.len() / 3 + 4)
+    let piece_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
+    let piece_token_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
+    if !encode_suffix_fast(v, std.bytes.of_str(text), mut ids, mut piece_starts, mut piece_token_starts) {
+        return Option<Session>.None
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    Option<Session>.Some(Session {
+        buf
+        ids
+        piece_starts
+        piece_token_starts
+        scratch_buf: std.bytes.Bytes.with_capacity(256)
+        scratch_ids: Vec.with_capacity(64)
+        scratch_piece_starts: Vec.with_capacity(64)
+        scratch_token_starts: Vec.with_capacity(64)
+        revision: 0
+        closed: false
+    })
+}
+
+pub fn Session.revision(s: Session) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    s.revision
+}
+
+pub fn Session.is_open(s: Session) -> bool { !s.closed }
+
+pub fn Session.text_len(s: Session) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    s.buf.len()
+}
+
+pub fn Session.text(s: Session) -> str fails { Error } {
+    if s.closed { fail .Closed }
+    s.buf.to_str() ?? { fail .StorageCorrupt }
+}
+
+// Borrowed UTF-8 bytes of the current text without copying. The view is only
+// valid until the next edit or close of this session.
+pub fn Session.text_bytes(s: Session) -> [u8] fails { Error } {
+    if s.closed { fail .Closed }
+    s.buf.view_of()
+}
+
+pub fn Session.snapshot(s: Session) -> Vec<u32> fails { Error } {
+    if s.closed { fail .Closed }
+    s.ids.clone()
+}
+
+pub fn Session.token_count(s: Session) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    s.ids.len()
+}
+
+// Copy token IDs into a caller buffer without allocating. Returns the number
+// copied (min(out.len, token_count)); callers check token_count first.
+pub fn Session.copy_ids(s: Session, mut out: [u32]) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    std.slice.copy_from(mut out, s.ids)
+}
+
+pub fn Session.close(mut s: Session) {
+    s.closed = true
+    s.buf = std.bytes.Bytes.new()
+    s.ids = []
+    s.piece_starts = []
+    s.piece_token_starts = []
+    s.scratch_buf = std.bytes.Bytes.new()
+    s.scratch_ids = []
+    s.scratch_piece_starts = []
+    s.scratch_token_starts = []
+}
+
+// Repack a live document after rollback. The allocator may keep pages
+// mapped for reuse by other sessions. No tokenization is needed.
+pub fn Session.compact(mut s: Session) {
+    let buf = std.bytes.Bytes.with_capacity(s.buf.len())
+    buf.push_bytes(s.buf.view_of())
+    s.buf = buf
+    s.ids = s.ids.slice(0, s.ids.len())
+    s.piece_starts = s.piece_starts.slice(0, s.piece_starts.len())
+    s.piece_token_starts = s.piece_token_starts.slice(0, s.piece_token_starts.len())
+    s.scratch_buf = std.bytes.Bytes.new()
+    s.scratch_ids = []
+    s.scratch_piece_starts = []
+    s.scratch_token_starts = []
+}
+
+priv fn Session.validate_edit(s: Session, revision: u64, remove_bytes: u64) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    if revision != s.revision { fail .StaleRevision { current: s.revision, given: revision } }
+    let old_len = s.buf.len()
+    if remove_bytes > old_len { fail .InvalidBoundary { remove_bytes, text_len: old_len } }
+    let keep_bytes = old_len - remove_bytes
+    if !is_char_boundary_bytes(s.buf.view_of(), keep_bytes) {
+        fail .InvalidBoundary { remove_bytes, text_len: old_len }
+    }
+    keep_bytes
+}
+
+priv struct PreparedEdit {
+    cand: u64
+    r: u64
+    j: u64
+    boundary_bytes_read: u64
+    ws_adjusted: bool
+}
+
+// o200k contractions, combining marks and case runs can change earlier
+// matches. Restart before a preserved single space between ASCII letters.
+// No o200k piece can span both letters. Without a fence, rescan from zero.
+priv fn ascii_letter(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn o_restart(text: [u8], starts: [u64], keep: u64) -> RestartChoice {
+    let i = if keep == 0 { 0u64 } else { piece_at(starts, keep - 1) }
+    while i > 0 {
+        let at = starts[i]
+        if at + 1 < keep && text[at] == 32 && ascii_letter(text[at-1]) && ascii_letter(text[at+1]) { break }
+        i -= 1
+    }
+    let start: u64 = if i == 0 { 0 } else { starts[i] }
+    RestartChoice { cand: i, boundary_bytes_read: keep - start, ws_adjusted: false }
+}
+
+priv fn Session.prepare_suffix(mut s: Session, keep_bytes: u64, append: [u8], is_o: bool) -> PreparedEdit {
+    let piece_count = s.piece_starts.len()
+    let choice = if is_o {
+        o_restart(s.buf.view_of(), s.piece_starts, keep_bytes)
+    } else {
+        choose_restart(s.buf.view_of(), s.piece_starts, keep_bytes)
+    }
+    let cand = choice.cand
+    let r: u64 = if piece_count == 0 { 0 } else { s.piece_starts[cand] }
+    let j: u64 = if piece_count == 0 { 0 } else { s.piece_token_starts[cand] }
+    s.scratch_buf.clear()
+    if keep_bytes > r { s.scratch_buf.push_bytes(s.buf.view_of()[r..keep_bytes]) }
+    if !append.is_empty() { s.scratch_buf.push_bytes(append) }
+    PreparedEdit {
+        cand
+        r
+        j
+        boundary_bytes_read: choice.boundary_bytes_read
+        ws_adjusted: choice.ws_adjusted
+    }
+}
+
+priv fn Session.commit_scratch(
+    mut s: Session,
+    cand: u64,
+    r: u64,
+    j: u64,
+    keep_bytes: u64,
+    append: [u8],
+    max_replacement: u64,
+) -> (u64, u64, u64) fails { Error } {
+    let common: u64 = if s.piece_starts.is_empty() {
+        0
+    } else {
+        common_prefix_len(s.scratch_ids, s.ids[j..])
+    }
+    let replacement_len = s.scratch_ids.len() - common
+    if replacement_len > max_replacement {
+        fail .Capacity { required: replacement_len }
+    }
+    let keep_ids = j + common
+
+    // Commit: update the owned text buffer in place, then reuse ID and
+    // piece-table capacity where possible.
+    s.buf.truncate(keep_bytes)
+    if !append.is_empty() { s.buf.push_bytes(append) }
+
+    s.ids.truncate(keep_ids)
+    let enc_len = s.scratch_ids.len()
+    for i in common..enc_len { s.ids.push(s.scratch_ids[i]) }
+
+    s.piece_starts.truncate(cand)
+    s.piece_token_starts.truncate(cand)
+    let piece_n = s.scratch_piece_starts.len()
+    for i in 0..piece_n {
+        s.piece_starts.push(r + s.scratch_piece_starts[i])
+        s.piece_token_starts.push(j + s.scratch_token_starts[i])
+    }
+    s.revision += 1
+    (s.revision, keep_ids, common)
+}
+
+pub struct AbiEditResult {
+    pub revision: u64
+    pub keep_ids: u64
+    pub count: u64
+    pub total_tokens: u64
+}
+
+// Validate and apply an edit from pre-validated UTF-8 `append` bytes directly
+// into `replacement_out`, using `VocabView`. Returns `None` without mutating
+// committed session state if `encode_suffix_fast` encounters a long or complex
+// piece requiring `magi_tokenizer` fallback (`edit_into_tokenizer`).
+pub fn Session.edit_into_fast(
+    mut s: Session,
+    v: VocabView,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    mut replacement_out: [u32],
+) -> Option<AbiEditResult> fails { Error } {
+    let keep_bytes = s.validate_edit(revision, remove_bytes)?
+    let prep = Session.prepare_suffix(mut s, keep_bytes, append, false)
+    if !encode_suffix_fast(
+        v,
+        s.scratch_buf.view_of(),
+        mut s.scratch_ids,
+        mut s.scratch_piece_starts,
+        mut s.scratch_token_starts,
+    ) {
+        return Option<AbiEditResult>.None
+    }
+    let committed = Session.commit_scratch(
+        mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),
+    )?
+    let count = s.scratch_ids.len() - committed.2
+    if count > 0 {
+        let _ = std.slice.copy_from(mut replacement_out, s.scratch_ids[committed.2..])
+    }
+    Option<AbiEditResult>.Some(AbiEditResult {
+        revision: committed.0
+        keep_ids: committed.1
+        count
+        total_tokens: s.ids.len()
+    })
+}
+
+// Fallback path for `edit_into_fast` using a full `magi_tokenizer.Tokenizer`.
+pub fn Session.edit_into_tokenizer(
+    mut s: Session,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    mut replacement_out: [u32],
+) -> AbiEditResult fails { Error } {
+    let keep_bytes = s.validate_edit(revision, remove_bytes)?
+    let prep = Session.prepare_suffix(mut s, keep_bytes, append, m.encoding() == .O200kBase)
+    let suffix = s.scratch_buf.to_str() ?? { fail .StorageCorrupt }
+    encode_suffix_into(m, suffix, mut s.scratch_ids, mut s.scratch_piece_starts, mut s.scratch_token_starts)
+    let committed = Session.commit_scratch(
+        mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),
+    )?
+    let count = s.scratch_ids.len() - committed.2
+    if count > 0 {
+        let _ = std.slice.copy_from(mut replacement_out, s.scratch_ids[committed.2..])
+    }
+    AbiEditResult {
+        revision: committed.0
+        keep_ids: committed.1
+        count
+        total_tokens: s.ids.len()
+    }
+}
+
+// Validate the edit and compute a bounded replacement without mutating `s`.
+// Returns Err without changing revision, text or IDs on stale revisions,
+// invalid cut boundaries, closed handles and insufficient replacement capacity.
+pub fn Session.edit_bounded(
+    mut s: Session,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: str,
+    max_replacement: u64,
+) -> EditInfo fails { Error } {
+    let old_len = s.buf.len()
+    let keep_bytes = s.validate_edit(revision, remove_bytes)?
+    let append_bytes = std.bytes.of_str(append)
+    let prep = Session.prepare_suffix(mut s, keep_bytes, append_bytes, m.encoding() == .O200kBase)
+    let suffix = s.scratch_buf.to_str() ?? { fail .StorageCorrupt }
+    encode_suffix_into(m, suffix, mut s.scratch_ids, mut s.scratch_piece_starts, mut s.scratch_token_starts)
+
+    let committed = Session.commit_scratch(
+        mut s, prep.cand, prep.r, prep.j, keep_bytes, append_bytes, max_replacement,
+    )?
+    let new_len = s.buf.len()
+    let replacement = s.scratch_ids.slice(committed.2, s.scratch_ids.len())
+
+    let fallback = old_len > 0 && prep.r == 0
+    let reason: RestartReason = if old_len == 0 {
+        .FreshStart
+    } else if prep.r == 0 {
+        .FullRescan
+    } else if prep.ws_adjusted {
+        .WhitespaceRun
+    } else {
+        .TailPiece
+    }
+
+    EditInfo {
+        patch: Patch { revision: committed.0, keep_ids: committed.1, replacement_ids: replacement }
+        bytes_rescanned: new_len - prep.r
+        boundary_bytes_read: prep.boundary_bytes_read
+        restart_byte: prep.r
+        attempts: 1
+        fallback
+        reason
+    }
+}
+
+// Unlimited edit; see edit_bounded for the atomic capacity-limited form.
+pub fn Session.edit_counted(
+    mut s: Session,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: str,
+) -> EditInfo fails { Error } {
+    s.edit_bounded(m, revision, remove_bytes, append, 0xffffffffffffffffu64)?
+}
+
+pub fn Session.edit(
+    mut s: Session,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: str,
+) -> Patch fails { Error } {
+    let info = s.edit_counted(m, revision, remove_bytes, append)?
+    info.patch
+}

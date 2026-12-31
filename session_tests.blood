@@ -1,0 +1,292 @@
+namespace incremental_bpe
+
+// Regression tests for the session contract. The oracle-backed campaigns are
+// campaign_runner.blood and fuzz_runner.blood; see evidence/T3-campaign.md.
+
+test "first regression: append and rollback across a merge" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "a")
+    assert s.snapshot()? == m.encode_ordinary("a")
+    assert s.revision()? == 0
+
+    let old = s.snapshot()?
+    let info = s.edit_counted(m, 0, 0, "b")?
+    let rebuilt = Vec.with_capacity(info.patch.keep_ids + info.patch.replacement_ids.len())
+    for i in 0..info.patch.keep_ids { rebuilt.push(old[i]) }
+    for id in info.patch.replacement_ids { rebuilt.push(id) }
+    assert rebuilt == m.encode_ordinary("ab")
+    assert s.snapshot()? == m.encode_ordinary("ab")
+    assert info.patch.revision == 1
+
+    let old2 = s.snapshot()?
+    let info2 = s.edit_counted(m, 1, 1, "")?
+    let rebuilt2 = Vec.with_capacity(info2.patch.keep_ids + info2.patch.replacement_ids.len())
+    for i in 0..info2.patch.keep_ids { rebuilt2.push(old2[i]) }
+    for id in info2.patch.replacement_ids { rebuilt2.push(id) }
+    assert rebuilt2 == m.encode_ordinary("a")
+    assert s.snapshot()? == m.encode_ordinary("a")
+    assert info2.patch.revision == 2
+}
+
+test "second regression: removing one byte from a multibyte character fails atomically" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "\u{e9}")
+    let before = s.snapshot()?
+    let result = try s.edit(m, 0, 1, "")
+    assert result.is_err()
+    match result {
+        .Err(Error.InvalidBoundary { remove_bytes, text_len }) => {
+            assert remove_bytes == 1
+            assert text_len == 2
+        }
+        _ => assert false
+    }
+    assert s.snapshot()? == before
+    assert s.revision()? == 0
+    assert s.text()? == "\u{e9}"
+}
+
+test "stale revisions and closed handles are rejected" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "x")
+    let _ = s.edit(m, 0, 0, "y")?
+    let stale = try s.edit(m, 0, 0, "z")
+    assert stale.is_err()
+    match stale {
+        .Err(Error.StaleRevision { current, given }) => {
+            assert current == 1
+            assert given == 0
+        }
+        _ => assert false
+    }
+    assert s.snapshot()? == m.encode_ordinary("xy")
+    s.close()
+    assert !s.is_open()
+    let closed = try s.edit(m, 1, 0, "z")
+    assert closed.is_err()
+    match closed {
+        .Err(Error.Closed) => assert true
+        _ => assert false
+    }
+    assert (try s.snapshot()).is_err()
+    assert (try s.revision()).is_err()
+}
+
+priv fn apply_edit(
+    m: magi_tokenizer.Tokenizer,
+    mut s: Session,
+    remove: u64,
+    append: str,
+) -> EditInfo fails { Error } {
+    let before_text = s.text()?
+    let before_ids = s.snapshot()?
+    let rev = s.revision()?
+    let info = s.edit_counted(m, rev, remove, append)?
+    let rebuilt = Vec.with_capacity(info.patch.keep_ids + info.patch.replacement_ids.len())
+    for i in 0..info.patch.keep_ids { rebuilt.push(before_ids[i]) }
+    for id in info.patch.replacement_ids { rebuilt.push(id) }
+    assert rebuilt == s.snapshot()?
+    assert s.snapshot()? == m.encode_ordinary(s.text()?)
+
+    let parts: Vec<str> = Vec.with_capacity(2)
+    let keep_bytes = before_text.len() - remove
+    if keep_bytes > 0 { parts.push(before_text[0..keep_bytes].clone()) }
+    if !append.is_empty() { parts.push(append.clone()) }
+    let expected_text = std.text.join(parts, "")
+    assert s.text()? == expected_text
+    assert info.patch.revision == rev + 1
+    info
+}
+
+test "small edit sequence reconstructs full encodes" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "Hello, world!")
+    let _ = apply_edit(m, mut s, 0, " How are you?")?
+    let _ = apply_edit(m, mut s, 0, "\nSecond line\r\n")?
+    let _ = apply_edit(m, mut s, 12, "")?
+    let _ = apply_edit(m, mut s, 0, " \u{4e16}\u{754c} \u{1f680}")?
+    let _ = apply_edit(m, mut s, 4, "!")?
+    let _ = apply_edit(m, mut s, 0, "  ")?
+    let _ = apply_edit(m, mut s, 2, "more")?
+    let _ = apply_edit(m, mut s, 4, "")?
+    assert s.snapshot()? == m.encode_ordinary(s.text()?)
+}
+
+test "piece 0 fallback covers a changed first piece" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "  a  b  ")
+    let info = s.edit_counted(m, 0, 7, "a")?
+    assert s.text()? == " a"
+    assert s.snapshot()? == m.encode_ordinary(" a")
+    assert info.patch.revision == 1
+}
+
+test "whitespace lookahead recomputes the whole run" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    // Regression: cl100k's `\s+(?!\S)` lookahead made the trailing two spaces
+    // one piece, but a later scan of just the suffix split them.
+    let s = Session.open(m, "  a  b  ")
+    let info = apply_edit(m, mut s, 6, "")?
+    assert s.text()? == "  "
+    assert s.snapshot()? == m.encode_ordinary("  ")
+    assert info.bytes_rescanned == 2
+    assert info.attempts == 1
+
+    // Trailing whitespace becomes the prefix of a following word.
+    let s2 = Session.open(m, "a  ")
+    let _ = apply_edit(m, mut s2, 0, "b")?
+    assert s2.snapshot()? == m.encode_ordinary("a  b")
+
+    // Mixed whitespace and newline runs roll back cleanly.
+    let s3 = Session.open(m, "x \n \t")
+    let _ = apply_edit(m, mut s3, 3, "y")?
+    assert s3.text()? == "x y"
+    assert s3.snapshot()? == m.encode_ordinary("x y")
+}
+
+test "slow reference session matches incremental patches" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let fast = Session.open(m, "alpha beta 123")
+    let slow = SlowSession.open(m, "alpha beta 123")
+    assert slow.snapshot()? == fast.snapshot()?
+
+    let _ = apply_edit(m, mut fast, 0, "\n  caf\u{e9} 4567")?
+    let _ = slow.edit(m, 0, 0, "\n  caf\u{e9} 4567")?
+    assert slow.snapshot()? == fast.snapshot()?
+
+    let _ = apply_edit(m, mut fast, 4, "")?
+    let _ = slow.edit(m, 1, 4, "")?
+    assert slow.snapshot()? == fast.snapshot()?
+
+    let _ = apply_edit(m, mut fast, 0, "!!")?
+    let _ = slow.edit(m, 2, 0, "!!")?
+    assert slow.snapshot()? == fast.snapshot()?
+    assert slow.text()? == fast.text()?
+
+    let before_text = slow.text()?.to_owned()
+    let before_ids = slow.snapshot()?
+    let stale = try slow.edit(m, 1, 0, "x")
+    assert stale.is_err()
+    assert slow.text()? == before_text
+    assert slow.snapshot()? == before_ids
+    assert slow.revision()? == 3
+    slow.close()
+    assert !slow.is_open()
+    assert (try slow.snapshot()).is_err()
+}
+
+test "bounded edits reject insufficient capacity atomically" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "alpha beta")
+    let before_text = s.text()?
+    let before_ids = s.snapshot()?
+    let before_count = s.token_count()?
+    let res = try s.edit_bounded(m, 0, 0, " gamma delta", 1)
+    assert res.is_err()
+    match res {
+        .Err(Error.Capacity { required }) => { assert required > 1 }
+        _ => assert false,
+    }
+    assert s.revision()? == 0
+    assert s.text()? == before_text
+    assert s.snapshot()? == before_ids
+    assert s.token_count()? == before_count
+    let info = s.edit_bounded(m, 0, 0, " gamma delta", 1000)?
+    assert info.patch.revision == 1
+    assert s.text()? == "alpha beta gamma delta"
+    assert s.snapshot()? == m.encode_ordinary("alpha beta gamma delta")
+}
+
+test "copy_ids writes into caller storage without changing the session" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "copy ids 12345")
+    let count = s.token_count()?
+    let out: Vec<u32> = Vec.filled(count, 0)
+    let copied = s.copy_ids(mut out)?
+    assert copied == count
+    let snap = s.snapshot()?
+    assert out == snap
+    assert s.snapshot()? == m.encode_ordinary("copy ids 12345")
+}
+
+test "text bytes view reflects edits without copying" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "hello")
+    assert s.text_bytes()? == std.bytes.of_str("hello")
+    let _ = apply_edit(m, mut s, 2, "lp")?
+    assert s.text_bytes()? == std.bytes.of_str("hellp")
+    s.close()
+    assert (try s.text_bytes()).is_err()
+}
+
+test "empty sessions and complete rollbacks" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "")
+    assert s.snapshot()?.is_empty()
+    let _ = apply_edit(m, mut s, 0, "alpha beta")?
+    let _ = apply_edit(m, mut s, 10, "")?
+    assert s.text()? == ""
+    assert s.snapshot()?.is_empty()
+    let _ = apply_edit(m, mut s, 0, "caf\u{e9}")?
+    assert s.snapshot()? == m.encode_ordinary("caf\u{e9}")
+}
+
+test "fast vocab view matches magi_tokenizer across fast and fallback paths" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let v = PreparedVocab.build() ?? { assert false; return }
+    let init = "fn check(x: u32) -> bool {\n    // caf\u{e9} 123456 don't\n    x > 0\n}\r\n"
+    let fast = Session.open_fast(v.view_of(), init) ?? { assert false; return }
+    assert fast.snapshot()? == m.encode_ordinary(init)
+
+    let out: Vec<u32> = Vec.filled(4096, 0)
+    // Short misses (ASCII and UTF-8) + whitespace + contractions hit fast path.
+    let fast_appends = [
+        " qzxwvt",
+        "   \n  \u{4e16}",
+        "'s 987654321",
+        " \u{4e16}\u{754c}\u{1f680}",
+    ]
+    let rev: u64 = 0
+    for app in fast_appends {
+        let opt = fast.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(app), mut out)?
+        assert opt.is_some()
+        rev += 1
+        assert fast.snapshot()? == m.encode_ordinary(fast.text()?)
+    }
+    // Long unbroken word (> 24 bytes) triggers fallback cleanly without mutating state first.
+    let fallback_appends = [
+        "supercalifragilisticexpialidociousword",
+    ]
+    for app in fallback_appends {
+        let res_fb = fast.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(app), mut out)?
+        assert res_fb.is_none()
+        assert fast.revision()? == rev
+        let fb = fast.edit_into_tokenizer(m, rev, 0, std.bytes.of_str(app), mut out)?
+        rev += 1
+        assert fb.revision == rev
+        assert fast.snapshot()? == m.encode_ordinary(fast.text()?)
+    }
+}
+
+test "o200k restarts after preserved spaces and handles edits without a fence" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.O200kBase)?
+    let s = Session.open(m, "the API can'")
+    let p = s.edit_counted(m, 0, 0, "t")?
+    assert p.restart_byte > 0
+    assert s.snapshot()? == m.encode_ordinary("the API can't")
+    let q = s.edit_counted(m, 1, 10, "re")?
+    assert q.restart_byte == 0
+    assert s.snapshot()? == m.encode_ordinary("there")
+}
+
+test "compacting after rollback does not invalidate revisions or piece offsets" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let s = Session.open(m, "a b c d e")
+    let _ = s.edit_counted(m, 0, 6, "b")?
+    let expected = s.snapshot()?
+    s.compact()
+    assert s.revision()? == 1
+    assert s.snapshot()? == expected
+    let _ = s.edit_counted(m, 1, 1, "ee")?
+    assert s.snapshot()? == m.encode_ordinary("a bee")
+}

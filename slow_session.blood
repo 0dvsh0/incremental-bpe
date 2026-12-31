@@ -1,0 +1,97 @@
+namespace incremental_bpe
+
+// Reference slow session for the T2 patch experiment and differential tests.
+// Every edit re-encodes the whole resulting text and returns the common ID
+// prefix as the retained patch prefix. No piece table or lookahead analysis is
+// used; this separates patch correctness from the incremental optimization.
+
+pub struct SlowSession {
+    priv text: str
+    priv ids: Vec<u32>
+    priv revision: u64
+    priv closed: bool
+}
+
+pub fn SlowSession.open(m: magi_tokenizer.Tokenizer, text: str) -> SlowSession {
+    let ids = m.encode_ordinary(text)
+    SlowSession { text: text.clone(), ids, revision: 0, closed: false }
+}
+
+pub fn SlowSession.revision(s: SlowSession) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    s.revision
+}
+
+pub fn SlowSession.is_open(s: SlowSession) -> bool { !s.closed }
+
+pub fn SlowSession.text_len(s: SlowSession) -> u64 fails { Error } {
+    if s.closed { fail .Closed }
+    s.text.len()
+}
+
+pub fn SlowSession.text(s: SlowSession) -> view str fails { Error } {
+    if s.closed { fail .Closed }
+    s.text
+}
+
+pub fn SlowSession.snapshot(s: SlowSession) -> Vec<u32> fails { Error } {
+    if s.closed { fail .Closed }
+    s.ids.clone()
+}
+
+pub fn SlowSession.close(mut s: SlowSession) {
+    s.closed = true
+    s.text = ""
+    s.ids = []
+}
+
+pub fn SlowSession.edit_counted(
+    mut s: SlowSession,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: str,
+) -> EditInfo fails { Error } {
+    if s.closed { fail .Closed }
+    if revision != s.revision { fail .StaleRevision { current: s.revision, given: revision } }
+    let old_len = s.text.len()
+    if remove_bytes > old_len { fail .InvalidBoundary { remove_bytes, text_len: old_len } }
+    let keep_bytes = old_len - remove_bytes
+    if !s.text.is_char_boundary(keep_bytes) {
+        fail .InvalidBoundary { remove_bytes, text_len: old_len }
+    }
+
+    let parts: Vec<str> = Vec.with_capacity(2)
+    if keep_bytes > 0 { parts.push(s.text[0..keep_bytes].clone()) }
+    if !append.is_empty() { parts.push(append.clone()) }
+    let new_text = std.text.join(parts, "")
+    let new_len = new_text.len()
+    let new_ids = m.encode_ordinary(new_text)
+    let common = common_prefix_len(new_ids, s.ids)
+    let replacement = new_ids.slice(common, new_ids.len())
+    let keep_ids = common
+    s.text = new_text
+    s.ids = new_ids
+    s.revision += 1
+
+    EditInfo {
+        patch: Patch { revision: s.revision, keep_ids, replacement_ids: replacement }
+        bytes_rescanned: new_len
+        boundary_bytes_read: 0
+        restart_byte: 0
+        attempts: 1
+        fallback: true
+        reason: .FullRescan
+    }
+}
+
+pub fn SlowSession.edit(
+    mut s: SlowSession,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: str,
+) -> Patch fails { Error } {
+    let info = s.edit_counted(m, revision, remove_bytes, append)?
+    info.patch
+}

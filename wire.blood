@@ -1,0 +1,61 @@
+namespace incremental_bpe.wire
+
+// Little-endian reader for the binary fixtures written by the Python
+// generators, plus the FNV-1a64 fingerprint they use for ID sequences.
+
+pub struct Reader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { std.Malformed } {
+    if r.pos >= r.data.len() { fail std.Malformed { at: r.pos } }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+pub fn Reader.u16(mut r: Reader) -> u64 fails { std.Malformed } {
+    let a = r.u8()?.to_u64()
+    let b = r.u8()?.to_u64()
+    a | (b << 8)
+}
+
+pub fn Reader.u32(mut r: Reader) -> u64 fails { std.Malformed } {
+    let a = r.u16()?
+    let b = r.u16()?
+    a | (b << 16)
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { std.Malformed } {
+    let a = r.u32()?
+    let b = r.u32()?
+    a | (b << 32)
+}
+
+pub fn Reader.text(mut r: Reader, n: u64) -> str fails { std.Malformed } {
+    if n > r.data.len() - r.pos { fail std.Malformed { at: r.pos } }
+    let start = r.pos
+    r.pos += n
+    std.text.from_utf8_slice(r.data[start..start + n])?
+}
+
+@overflow(wrap)
+pub fn fnv1a64(ids: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for id in ids { h = (h ^ id.to_u64()) * 0x100000001b3 }
+    h
+}
+
+// Position-weighted sum used by the workload oracle. numpy can compute it
+// without a Python loop. id + 1 keeps token 0 visible.
+@overflow(wrap)
+pub fn id_hash(ids: [u32]) -> u64 {
+    let h: u64 = 0
+    let weight: u64 = 1
+    for id in ids {
+        h += (id.to_u64() + 1) * weight
+        weight *= 0x100000001b3
+    }
+    h
+}
