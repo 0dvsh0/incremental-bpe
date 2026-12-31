@@ -26,10 +26,10 @@ jobs:
       TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.vocab-cache
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install Blood 0.0.27
@@ -48,8 +48,8 @@ jobs:
           python -c 'import hashlib,sys; assert hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest()==sys.argv[2]' "$file" "$sha"
           mkdir toolchain
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "$file" -d toolchain
-            cygpath -w "$PWD/toolchain/bin" >> "$GITHUB_PATH"
+            python -m zipfile -e "$file" toolchain
+            python -c 'from pathlib import Path;print(Path("toolchain/bin").resolve())' >> "$GITHUB_PATH"
           else
             tar xzf "$file" -C toolchain
             dirname "$(find "$PWD/toolchain" -type f -name blood -print -quit)" >> "$GITHUB_PATH"
@@ -68,11 +68,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd release && shasum -a 256 -c SHA256SUMS) || (cd release && sha256sum -c SHA256SUMS)
+          python - <<'PY'
+          from pathlib import Path
+          from hashlib import sha256
+          for line in Path("release/SHA256SUMS").read_text().splitlines():
+              digest, name = line.split()
+              assert sha256((Path("release") / name).read_bytes()).hexdigest() == digest
+          PY
           python -m pip install --no-index release/*none-any.whl
           python scripts/check_wheel.py tiktoken --full
           python -m pip uninstall -y incremental-bpe
-          python -m pip install --no-index $(ls release/*.whl | grep -v none-any)
+          for wheel in release/*.whl; do
+            if [[ "$wheel" != *none-any.whl ]]; then python -m pip install --no-index "$wheel"; fi
+          done
           export IBPE_LIBRARY="$(python -c 'import pathlib,sys;print((pathlib.Path("release") / {"darwin":"libibpe.dylib","win32":"ibpe.dll","linux":"libibpe.so"}[sys.platform]).resolve())')"
           python scripts/check_wheel.py blood --full
       - name: Check additional CPython versions with fresh environments
@@ -85,7 +93,7 @@ jobs:
               uv run --no-project --isolated --python "$version" --with "$wheel" --with tiktoken==0.12.0 python -I -B tests/test_public.py
             done
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: github.event_name == 'workflow_dispatch'
         with:
           name: packages-${{ matrix.runner }}
