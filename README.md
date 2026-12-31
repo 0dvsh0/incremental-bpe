@@ -1,5 +1,9 @@
 # incremental-bpe
 
+[![Release](https://img.shields.io/github/v/release/0dvsh0/incremental-bpe?sort=semver)](https://github.com/0dvsh0/incremental-bpe/releases/tag/v0.2.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11--3.14-blue)](https://www.python.org/)
+
 Keep token IDs in sync with a UTF-8 document as its suffix changes. Each edit returns the number of IDs to keep and a replacement tail. This is useful for long, repeatedly edited prompts when the consumer can apply a patch directly.
 
 **Version 0.2.0** supports ordinary and explicitly allowed special tokens in cl100k_base and o200k_base. Both profiles use the original vocabulary without normalization. Use one session per document. Avoid old 0.1.0 development builds due to shared output buffers across sessions.
@@ -47,6 +51,49 @@ A suffix replacement can change a token that began before the edit. Always use t
 - `decode_bytes(ids)` preserves arbitrary token fragments. `decode(ids, errors="replace")` decodes UTF-8 and can use `errors="strict"`. Reject unknown IDs with status 10.
 - `open(text="")` starts at revision zero. `edit(revision, remove_bytes, append)` advances the revision once on success, including no-ops. Read `snapshot()` for a copy. Use `snapshot_with_revision()` to read the pair atomically. Concurrent edits using the same expected revision have one winner.
 - Use context managers. A shared Python engine accepts concurrent opens. Closing it prevents new calls while in-flight calls can finish. Live sessions survive engine closure. A session serializes edits, snapshots and close. Close sessions promptly, particularly after large documents. Native handle capacity is finite and session scratch storage can retain its high-water allocation. Create engines within each worker process.
+
+## Benchmarks
+
+Measured on Linux x86-64 (WSL2 Ubuntu 24.04, Intel Core i3-12100F), Blood 0.0.27, CPython 3.12.3, single-threaded, over a held-out workload (seed `20261231`, 63,000 edits, 9 traces; `coding_*` synthetic, `real_*` CPython stdlib source). Five alternating runs per configuration; cells are medians across runs and improvements are paired within each run (`1 − candidate / baseline`). Correctness is checked before timing — **0 mismatches** across the 63,000-edit replay and 100,000-edit campaigns per profile. Tables cover `cl100k_base` ordinary encoding; `o200k_base` is correctness-tested but not in these performance tables. Reproduce a comparison with the commands in [CONTRIBUTING.md](CONTRIBUTING.md#reproduce-a-cached-comparison) and `python scripts/pilot.py`.
+
+**Headline:** at 1 MiB, a single-edit update is **99.8% lower p95 than full re-encoding** with GigaToken, and **25–34% lower p95 than a 512-byte prefix cache** over GigaToken. The cache wins when requests group many edits (see below) — measure your own request shape before switching.
+
+### Python update latency vs. full re-encoding
+
+Bringing caller-owned IDs up to date after one suffix edit (`cp311-abi3` + `VocabView` build). The baseline re-encodes the full prompt with GigaToken 0.11.0 and diffs it.
+
+| Workload | incremental-bpe p50 / p95 | GigaToken full re-encode p50 / p95 | p95 reduction (paired) |
+| --- | --- | --- | --- |
+| Short prompt | 0.93 µs / 8.3 µs | 2.9 µs / 8.3 µs | +2.5% — parity |
+| `coding_4k` (4 KiB) | 3.0 µs / 15.1 µs | 20.2 µs / 31.0 µs | **+50.5%** |
+| `coding_64k` (64 KiB) | 3.1 µs / 15.9 µs | 304 µs / 584 µs | **+97.3%** |
+| `real_64k` (64 KiB) | 1.7 µs / 6.5 µs | 1.19 ms / 2.09 ms | **+99.7%** |
+| `coding_1m` (1 MiB) | 4.4 µs / 25.3 µs | 6.00 ms / 9.45 ms | **+99.8%** |
+| `real_1m` (1 MiB) | 2.0 µs / 8.1 µs | 3.34 ms / 4.34 ms | **+99.8%** |
+| Pathological single word | 2.42 ms / 3.83 ms | 6.19 ms / 9.47 ms | **+59.5%** |
+
+At the native layer (same Blood encoder, patch vs. full encode + diff, independently rerun) p95 was 10.6 µs vs. 27.30 ms on `coding_1m` and 6.5 µs vs. 16.78 ms on `real_1m` — **99.96% lower** in both cases. On long sessions the incremental path rescans ≈109 bytes per edit, skipping 99.99% of the input. In the same matrix, full re-encoding of `real_1m` measured 157.03 ms p95 with `tiktoken` and 116.94 ms with Hugging Face `tokenizers`.
+
+### Vs. a prefix cache (released v0.2.0 wheel)
+
+Full re-encoding is not the bar a production system has to beat — a cached tokenizer is. The downloaded v0.2.0 wheel was compared against an experimental 512-byte-spaced prefix cache over GigaToken (negative means the candidate is slower):
+
+| 1 MiB workload and request shape | incremental-bpe | Control | Paired reduction |
+| --- | ---: | ---: | ---: |
+| Synthetic, single edit p95 vs. cached | 20.91 µs | 31.63 µs (cache) | **+34.15%** |
+| CPython source, single edit p95 vs. cached | 8.23 µs | 10.63 µs (cache) | **+25.49%** |
+| CPython source, full-transcript frontend CPU/turn vs. full encode | 2.178 ms | 4.490 ms (full GigaToken) | **+51.18%** |
+| CPython source, full-transcript frontend CPU/turn vs. cached | 2.178 ms | 2.198 ms (cache) | +1.24% — parity |
+| CPython source, grouped revision CPU (20 edits/request) vs. cached | 58.80 µs | 38.55 µs (cache) | **−50.40% — cache wins** |
+| Synthetic, grouped revision CPU (20 edits/request) vs. cached | 157.99 µs | 87.52 µs (cache) | **−81.41% — cache wins** |
+
+### Caveats
+
+- Best fit: long, warm sessions (≥64 KiB) that currently re-encode the whole prompt per edit. Short prompts are at parity; use stateless encoding there.
+- **Keep an existing prefix cache when requests group many edits** (20 edits per JSON request here): the cache was 1.5–1.8× faster on turn CPU in that shape.
+- Difficult inputs fall back to a full rescan — single huge words, long whitespace runs, periodic text — and the incremental overhead can then make it slower than a plain full encode at the native layer.
+- State has a cost: measured session memory was 5.3–8.0× the initial text size (≈5.6–8.4 MB per 1 MiB session). Use `max_bytes`, `compact()`, or an isolated session (below) where the OS must reclaim memory on close.
+- Correctness behind the timing: 100,000 valid campaign edits plus 342 invalid cuts and 342 stale revisions per profile, 0 mismatches; hosted CI on CPython 3.11–3.14 across Windows x64, macOS Apple Silicon, Linux x86-64 and ARM64.
 
 ## Controlling memory
 
