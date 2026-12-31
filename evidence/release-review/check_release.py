@@ -60,7 +60,7 @@ def independent_patches(open_one):
         del returned[:]
 
 
-def campaign():
+def campaign(profile):
     # The native campaign runner calls edit_counted. Replay the full token
     # vectors through the optimized Python ABI, including rejected edits.
     import incremental_bpe as m
@@ -78,11 +78,18 @@ def campaign():
 
     assert take(4) == b"IBPE" and number() == 1
     total = [0, 0, 0]
-    with m.Engine() as engine:
+    oracle = None
+    if profile != "cl100k_base":
+        import tiktoken
+        oracle = tiktoken.get_encoding(profile)
+    with m.Engine(profile) as engine:
         for _ in range(number()):
             name = take(number("H")).decode()
-            with engine.open(take(number())) as session:
+            text = take(number())
+            with engine.open(text) as session:
                 ids, rev = session.snapshot(), 0
+                if oracle:
+                    assert ids.tolist() == oracle.encode_ordinary(text.decode())
                 for i in range(number()):
                     kind, remove, append = number("B"), number("Q"), take(number())
                     total[kind] += 1
@@ -95,6 +102,9 @@ def campaign():
                             raise AssertionError((name, i, "accepted invalid edit"))
                     else:
                         expected = array("I", take(number() * 4))
+                        if oracle:
+                            text = text[:len(text) - remove] + append
+                            expected = array("I", oracle.encode_ordinary(text.decode()))
                         after, keep, patch = session.edit(rev, remove, append)
                         assert after == rev + 1 and keep <= len(ids)
                         del ids[keep:]
@@ -103,13 +113,14 @@ def campaign():
                         rev = after
                     assert session.revision == rev and session.snapshot() == ids, (name, i, "wrong state")
     assert pos == len(data) and total == [100000, 342, 342]
-    print(json.dumps(dict(success=total[0], boundary=total[1], stale=total[2], mismatches=0)))
+    print(json.dumps(dict(profile=profile, success=total[0], boundary=total[1], stale=total[2], mismatches=0)))
 
 
 def main():
     if not __debug__:
         raise SystemExit("Run with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("cl100k_base", "o200k_base"), default="cl100k_base")
     parser.add_argument("--opens", type=int, default=16000)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--interval", type=float)
@@ -118,7 +129,7 @@ def main():
     mode.add_argument("--campaign", action="store_true")
     args = parser.parse_args()
     if args.campaign:
-        campaign()
+        campaign(args.profile)
         return
     if args.interval:
         sys.setswitchinterval(args.interval)

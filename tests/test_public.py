@@ -111,6 +111,29 @@ class PublicAPI(unittest.TestCase):
 
                     list(pool.map(open_or_close, range(8)))
 
+    def test_isolation(self):
+        for profile in PROFILES:
+            with bpe.Engine(profile, max_bytes=1200000) as e:
+                with e.open("first", isolated=True) as s:
+                    child = s._child
+                    ids = s.snapshot()
+                    tail = " hi" * 350000
+                    rev, keep, patch = s.edit(0, 0, tail)
+                    self.assertEqual(ids[:keep] + patch, e.encode("first" + tail))
+                    self.reject(bpe.STALE_REVISION, s.edit, 0, 0, "")
+                    self.reject(bpe.LIMIT, s.edit, 1, 0, "a" * 200000)
+                    s.edit(1, len(tail), " ok")
+                    s.compact()
+                    self.assertEqual(s.snapshot_with_revision(), (2, e.encode("first ok")))
+                self.assertEqual(child.poll(), 0)
+                self.reject(bpe.INVALID_HANDLE, s.snapshot)
+        with bpe.Engine() as e, e.open("a", isolated=True) as s:
+            s._child.terminate()
+            s._child.wait(timeout=10)
+            with self.assertRaises(RuntimeError):
+                s.snapshot()
+            self.reject(bpe.INVALID_HANDLE, s.edit, 0, 0, "b")
+
     def test_limits_and_compaction(self):
         for profile in PROFILES:
             for markers in [(), "all"]:

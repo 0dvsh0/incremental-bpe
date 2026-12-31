@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          python -m pip install pyblood==0.1.0 build "setuptools>=77" wheel tiktoken==0.12.0 twine
+          python -m pip install pyblood==0.1.0 build "setuptools>=77" wheel tiktoken==0.12.0 twine uv
           if [[ "$RUNNER_OS" == Linux ]]; then python -m pip install auditwheel patchelf; fi
           if [[ "$RUNNER_OS" != Windows ]]; then python -m pip install abi3audit; fi
           python -u scripts/build_release.py all
@@ -75,6 +75,16 @@ jobs:
           python -m pip install --no-index $(ls release/*.whl | grep -v none-any)
           export IBPE_LIBRARY="$(python -c 'import pathlib,sys;print((pathlib.Path("release") / {"darwin":"libibpe.dylib","win32":"ibpe.dll","linux":"libibpe.so"}[sys.platform]).resolve())')"
           python scripts/check_wheel.py blood --full
+      - name: Check additional CPython versions with fresh environments
+        shell: bash
+        run: |
+          set -euo pipefail
+          for version in 3.11 3.13 3.14; do
+            for wheel in release/*.whl; do
+              echo "Checking $version and $wheel"
+              uv run --no-project --isolated --python "$version" --with "$wheel" --with tiktoken==0.12.0 python -I -B tests/test_public.py
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:

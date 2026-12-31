@@ -133,7 +133,7 @@ def concurrency(enc) -> None:
             session = engine.open(text)
             for step in range(2000):
                 append = f" step-{step}  \n" if step % 7 else "it's 12345"
-                remove = 4 if step % 11 == 0 and text.isascii() else 0
+                remove = 4 if step and step % 11 == 0 else 0
                 text = text[: len(text) - remove] + append
                 session.edit(step, remove, append)
                 if step % 200 == 0:

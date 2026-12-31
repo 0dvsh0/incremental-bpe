@@ -11,6 +11,10 @@ license-files = ["LICENSE", "NOTICE", "licenses/*"]
 description = "Stateful incremental BPE sessions for cl100k_base and o200k_base"
 requires-python = ">=3.11"
 
+[project.urls]
+Repository = "https://github.com/0dvsh0/incremental-bpe"
+Issues = "https://github.com/0dvsh0/incremental-bpe/issues"
+
 [project.scripts]
 incremental-bpe = "incremental_bpe.__main__:main"
 

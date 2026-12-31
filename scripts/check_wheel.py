@@ -22,6 +22,7 @@ if __name__ == "__main__":
     check = "evidence/release-review/check_release.py"
     if args.full:
         run(check, "--campaign")
+        run(check, "--campaign", "--profile", "o200k_base")
     if args.backend == "blood":
         run(check)
         if args.full:

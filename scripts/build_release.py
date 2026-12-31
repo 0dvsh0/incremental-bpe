@@ -19,7 +19,7 @@ VERSION = PROJECT["version"]
 LICENSES = ["LICENSE", "NOTICE", "licenses/BLOOD-LICENSE", "licenses/BLOOD-THIRD-PARTY-NOTICES.md",
             "licenses/BLOOD-UNICODE-LICENSE.txt", "licenses/MAGI-NOTICE", "licenses/PYBLOOD-LICENSE"]
 CORE = LICENSES + ["README.md", "pyproject.toml", "python/incremental_bpe/__init__.py",
-                   "python/incremental_bpe/__main__.py"]
+                   "python/incremental_bpe/__main__.py", "python/incremental_bpe/_isolated.py"]
 SOURCE = CORE + [
     ".github/workflows/ci.yml", ".gitattributes", ".gitignore", "CONTRIBUTING.md", "package.lock", "package.blood",
     "c_abi.blood", "session.blood", "session_tests.blood", "fast_cl100k.blood", "fixtures_check.blood",
@@ -28,7 +28,7 @@ SOURCE = CORE + [
     "scripts/generate_campaign.py", "scripts/generate_fixtures.py", "scripts/generate_oracle.py",
     "scripts/generate_workload.py", "scripts/smoke_ctypes.py", "scripts/consumer_test.py",
     "scripts/audit_cached_baseline.py", "scripts/bench_python.py", "scripts/workload.py",
-    "scripts/portable_runtime.py", "scripts/pilot.py", "evidence/release-review/check_release.py",
+    "scripts/replay_workload.py", "scripts/serving_replay.py", "scripts/portable_runtime.py", "scripts/pilot.py", "evidence/release-review/check_release.py",
     "fixtures/campaign_seed20261230.bin", "fixtures/campaign_seed20261230.meta.json",
     "fixtures/cl100k_fixtures.tsv", "fixtures/cl100k_fixtures.meta.json",
 ]

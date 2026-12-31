@@ -151,7 +151,9 @@ class _Codec:
 
     def ordinary(self, text):
         if self.reference is not None:
-            return array("I", self.reference.encode_ordinary(_unicode(text)))
+            value = _unicode(text)
+            value.encode()  # reject unpaired surrogates before tiktoken can replace them
+            return array("I", self.reference.encode_ordinary(value))
         session, ids = self.start(text)
         with session:
             del ids[session.token_count:]
@@ -209,10 +211,18 @@ class Engine:
             raise TypeError("incremental must be a boolean")
         if backend == "auto":
             backend = "tiktoken" if _PORTABLE else "blood"
-        self.profile = profile
-        self.backend = backend
+        self._profile = profile
+        self._backend = backend
         self._lock = Lock()
         self._codec = _Codec(profile, backend, allowed_special, max_bytes, incremental)
+
+    @property
+    def profile(self) -> str:
+        return self._profile
+
+    @property
+    def backend(self) -> str:
+        return self._backend
 
     def _acquire(self) -> _Codec:
         with self._lock:
@@ -220,8 +230,16 @@ class Engine:
                 raise IbpeError(INVALID_HANDLE)
             return self._codec
 
-    def open(self, text: str | bytes = "") -> Session:
+    def open(self, text: str | bytes = "", *, isolated: bool = False) -> Session:
         codec = self._acquire()
+        if isolated:
+            from ._isolated import IsolatedSession
+            codec.check_size(text)
+            value = _unicode(text)
+            value.encode()
+            return IsolatedSession(dict(profile=self.profile, backend=self.backend,
+                                        allowed_special=sorted(codec.allowed), max_bytes=codec.limit,
+                                        incremental=codec.incremental), value)
         if codec.reference is not None or codec.pattern or not codec.incremental:
             return _SegmentSession(codec, text)
         return codec.start(text)[0]
