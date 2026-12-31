@@ -85,6 +85,30 @@ priv fn encode_suffix_into(
     }
 }
 
+// Resume piece-by-piece encoding of `sub` at byte offset `start`, appending
+// to vectors that already hold the encoded pieces before `start` (the fast
+// path stopped there). `start` must be a pre-tokenizer piece boundary in
+// `sub`, which is where `encode_suffix_fast` stops, so scanning the slice
+// from `start` yields the same pieces as scanning all of `sub`. Piece and
+// token offsets stay relative to the start of `sub`.
+priv fn encode_suffix_rest_into(
+    m: magi_tokenizer.Tokenizer,
+    sub: str,
+    start: u64,
+    mut ids: Vec<u32>,
+    mut piece_starts: Vec<u64>,
+    mut token_starts: Vec<u64>,
+) {
+    let it = m.pieces(sub[start..])
+    let byte_pos: u64 = start
+    while it.next() is .Some(piece) {
+        piece_starts.push(byte_pos)
+        token_starts.push(ids.len())
+        m.encode_ordinary_into(piece, mut ids)
+        byte_pos += piece.len()
+    }
+}
+
 // Largest piece index whose start is <= pos. Requires non-empty starts and
 // starts[0] == 0.
 priv fn piece_at(starts: [u64], pos: u64) -> u64 {
@@ -224,7 +248,7 @@ pub fn Session.open_fast(v: VocabView, text: str) -> Option<Session> {
     let ids: Vec<u32> = Vec.with_capacity(text.len() / 3 + 4)
     let piece_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
     let piece_token_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
-    if !encode_suffix_fast(v, std.bytes.of_str(text), mut ids, mut piece_starts, mut piece_token_starts) {
+    if encode_suffix_fast(v, std.bytes.of_str(text), mut ids, mut piece_starts, mut piece_token_starts) is .Some(_) {
         return Option<Session>.None
     }
     let buf = std.bytes.Bytes.with_capacity(text.len())
@@ -418,10 +442,23 @@ pub struct AbiEditResult {
     pub total_tokens: u64
 }
 
+// Outcome of `Session.edit_into_fast`. `ResumeAt(pos)` means the fast path
+// encoded every piece before byte `pos` of the prepared suffix into the
+// session scratch vectors and stopped at a piece it cannot handle, without
+// committing any session state. The caller finishes the edit with
+// `Session.edit_into_tokenizer_resume` at that offset instead of paying to
+// re-encode the already-completed prefix pieces.
+pub enum FastEdit {
+    Done(AbiEditResult)
+    ResumeAt(u64)
+}
+
 // Validate and apply an edit from pre-validated UTF-8 `append` bytes directly
-// into `replacement_out`, using `VocabView`. Returns `None` without mutating
-// committed session state if `encode_suffix_fast` encounters a long or complex
-// piece requiring `magi_tokenizer` fallback (`edit_into_tokenizer`).
+// into `replacement_out`, using `VocabView`. Returns `.ResumeAt(pos)` without
+// mutating committed session state if `encode_suffix_fast` encounters a long
+// or complex piece requiring `magi_tokenizer` for the remainder of the suffix
+// (`edit_into_tokenizer_resume`); pieces before `pos` stay in the scratch
+// vectors for the resumed encoding to build on.
 pub fn Session.edit_into_fast(
     mut s: Session,
     v: VocabView,
@@ -429,17 +466,18 @@ pub fn Session.edit_into_fast(
     remove_bytes: u64,
     append: [u8],
     mut replacement_out: [u32],
-) -> Option<AbiEditResult> fails { Error } {
+) -> FastEdit fails { Error } {
     let keep_bytes = s.validate_edit(revision, remove_bytes)?
     let prep = Session.prepare_suffix(mut s, keep_bytes, append, false)
-    if !encode_suffix_fast(
+    match encode_suffix_fast(
         v,
         s.scratch_buf.view_of(),
         mut s.scratch_ids,
         mut s.scratch_piece_starts,
         mut s.scratch_token_starts,
     ) {
-        return Option<AbiEditResult>.None
+        .Some(fail_pos) => return FastEdit.ResumeAt(fail_pos),
+        .None => {}
     }
     let committed = Session.commit_scratch(
         mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),
@@ -448,7 +486,7 @@ pub fn Session.edit_into_fast(
     if count > 0 {
         let _ = std.slice.copy_from(mut replacement_out, s.scratch_ids[committed.2..])
     }
-    Option<AbiEditResult>.Some(AbiEditResult {
+    FastEdit.Done(AbiEditResult {
         revision: committed.0
         keep_ids: committed.1
         count
@@ -469,6 +507,42 @@ pub fn Session.edit_into_tokenizer(
     let prep = Session.prepare_suffix(mut s, keep_bytes, append, m.encoding() == .O200kBase)
     let suffix = s.scratch_buf.to_str() ?? { fail .StorageCorrupt }
     encode_suffix_into(m, suffix, mut s.scratch_ids, mut s.scratch_piece_starts, mut s.scratch_token_starts)
+    let committed = Session.commit_scratch(
+        mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),
+    )?
+    let count = s.scratch_ids.len() - committed.2
+    if count > 0 {
+        let _ = std.slice.copy_from(mut replacement_out, s.scratch_ids[committed.2..])
+    }
+    AbiEditResult {
+        revision: committed.0
+        keep_ids: committed.1
+        count
+        total_tokens: s.ids.len()
+    }
+}
+
+// Finish an edit that `Session.edit_into_fast` stopped partway through: the
+// scratch vectors already hold the fast-encoded pieces before byte
+// `fail_pos` of the prepared suffix, so only the remainder is encoded with
+// `magi_tokenizer`. Must be called on the same session with the same
+// revision/remove/append as the stopped `edit_into_fast` attempt (committed
+// state is unchanged, so revalidation passes and the prepared suffix is
+// rebuilt identically). Piece/token offsets remain relative to the suffix
+// start, exactly as a full `edit_into_tokenizer` encode would produce.
+pub fn Session.edit_into_tokenizer_resume(
+    mut s: Session,
+    m: magi_tokenizer.Tokenizer,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    mut replacement_out: [u32],
+    fail_pos: u64,
+) -> AbiEditResult fails { Error } {
+    let keep_bytes = s.validate_edit(revision, remove_bytes)?
+    let prep = Session.prepare_suffix(mut s, keep_bytes, append, m.encoding() == .O200kBase)
+    let suffix = s.scratch_buf.to_str() ?? { fail .StorageCorrupt }
+    encode_suffix_rest_into(m, suffix, fail_pos, mut s.scratch_ids, mut s.scratch_piece_starts, mut s.scratch_token_starts)
     let committed = Session.commit_scratch(
         mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),
     )?

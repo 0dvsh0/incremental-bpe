@@ -285,6 +285,13 @@ class Session:
         with self._lock:
             self._require_open()
             append_b = append.encode("utf-8") if isinstance(append, str) else bytes(append)
+            # Size the output buffer to the append up front: replacement IDs
+            # number at most one per suffix byte, so an append-sized buffer
+            # almost always avoids a NEED_SPACE refusal, which would repeat
+            # the whole encode. The restart piece before the edit can still
+            # overflow it for tiny appends; the retry below handles that.
+            if len(append_b) > len(self._out):
+                self._out = (ctypes.c_uint32 * len(append_b))()
             while True:
                 status, next_revision, keep, count = self._lib.raw_edit(
                     self._handle, revision, remove_bytes, append_b, self._out, len(self._out), self._meta,

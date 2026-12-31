@@ -100,10 +100,13 @@ priv fn edit_session(
                 ses.edit_into_tokenizer(tok, revision, remove_bytes, append, mut replacement_out)?
             }
             .Cl(cl) => match ses.edit_into_fast(cl.view_of(), revision, remove_bytes, append, mut replacement_out)? {
-                .Some(r) => r,
-                .None => {
+                .Done(r) => r,
+                .ResumeAt(fail_pos) => {
+                    // The fast path already encoded the suffix pieces before
+                    // `fail_pos` into the session scratch vectors; encode only
+                    // the remainder with magi_tokenizer instead of redoing it.
                     let tok = magi_tokenizer.Tokenizer.from_vocabulary(.Cl100kBase, cl.bytes[..], cl.classes.clone())?
-                    ses.edit_into_tokenizer(tok, revision, remove_bytes, append, mut replacement_out)?
+                    ses.edit_into_tokenizer_resume(tok, revision, remove_bytes, append, mut replacement_out, fail_pos)?
                 }
             }
         }

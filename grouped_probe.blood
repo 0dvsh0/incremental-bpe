@@ -1,0 +1,171 @@
+namespace incremental_bpe.groupedprobe
+
+// Probe: time grouped (20-op coalesced) edits on one trace in-process.
+// Usage: grouped_probe WORKLOAD SESSION fast|magi REPS
+
+priv struct Op {
+    remove: u64
+    append: str
+}
+
+priv struct Grouped {
+    remove: u64
+    append: Vec<u8>
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+priv fn load_one(data: [u8], wanted: str) -> Option<(str, Vec<Op>)> fails { std.Malformed } {
+    let r = incremental_bpe.wire.Reader { data, pos: 0 }
+    if r.text(4)? != "IBWK" { fail std.Malformed { at: 0 } }
+    if r.u32()? != 2 { fail std.Malformed { at: 4 } }
+    let count = r.u32()?
+    let found: Option<(str, Vec<Op>)> = Option<(str, Vec<Op>)>.None
+    for _ in 0..count {
+        let name_len = r.u16()?
+        let name = r.text(name_len)?.clone()
+        let init_len = r.u32()?
+        let init = r.text(init_len)?.clone()
+        let _init_tokens = r.u32()?
+        let _init_hash = r.u64()?
+        let _max_bytes = r.u32()?
+        let op_count = r.u32()?
+        let ops: Vec<Op> = []
+        for _ in 0..op_count {
+            let remove = r.u64()?
+            let append_len = r.u32()?
+            let append = r.text(append_len)?
+            let _tokens = r.u32()?
+            let _hash = r.u64()?
+            ops.push(Op { remove, append: append.clone() })
+        }
+        if name == wanted {
+            found = Option<(str, Vec<Op>)>.Some((init, ops))
+        }
+    }
+    found
+}
+
+priv fn percentile(sorted: [u64], p: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let rank = (sorted.len() * p + 99) / 100
+    sorted[std.num.max(rank, 1u64) - 1]
+}
+
+priv fn run(path: str, session: str, mode: str, reps: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, incremental_bpe.Error } {
+    let data = std.sys.Fs.read(path)?
+    let loaded = load_one(data, session)?
+    let (init, ops) = match loaded {
+        .Some(pair) => pair,
+        .None => { fail std.Malformed { at: 0 } }
+    }
+    // Build grouped net edits (every 20 ops), mirroring scripts/serving_replay.py.
+    let grouped: Vec<Grouped> = []
+    let prev: Vec<u8> = []
+    for b in std.bytes.of_str(init) { prev.push(b) }
+    let cur: Vec<u8> = []
+    for b in prev { cur.push(b) }
+    let index: u64 = 0
+    for op in ops {
+        index += 1
+        cur.truncate(cur.len() - op.remove)
+        for b in std.bytes.of_str(op.append) { cur.push(b) }
+        if index % 20 == 0 {
+            let cut = common_prefix(prev, cur)
+            let app: Vec<u8> = []
+            for b in cur[cut..] { app.push(b) }
+            grouped.push(Grouped { remove: prev.len() - cut, append: app })
+            prev = []
+            for b in cur { prev.push(b) }
+            if grouped.len() >= 200 { break }
+        }
+    }
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let v = incremental_bpe.PreparedVocab.build() ?? { fail std.Malformed { at: 0 } }
+    let lat: Vec<u64> = Vec.with_capacity(grouped.len() * reps)
+    let fallbacks: u64 = 0
+    let checksum: u64 = 0
+    let out: Vec<u32> = Vec.filled(16384, 0)
+    for _ in 0..reps {
+        let ses: incremental_bpe.Session = match mode {
+            "magi" => incremental_bpe.Session.open(m, init),
+            _ => match incremental_bpe.Session.open_fast(v.view_of(), init) {
+                .Some(s) => s,
+                .None => incremental_bpe.Session.open(m, init),
+            },
+        }
+        let rev: u64 = 0
+        for g in grouped {
+            let start = std.perf.now_ns()
+            let res = if mode == "magi" {
+                ses.edit_into_tokenizer(m, rev, g.remove, g.append, mut out)?
+            } else {
+                match ses.edit_into_fast(v.view_of(), rev, g.remove, g.append, mut out)? {
+                    .Done(r) => r,
+                    .ResumeAt(pos) => {
+                        fallbacks += 1
+                        ses.edit_into_tokenizer_resume(m, rev, g.remove, g.append, mut out, pos)?
+                    }
+                }
+            }
+            lat.push(std.perf.now_ns() - start)
+            checksum += res.keep_ids + res.count + res.total_tokens
+            rev += 1
+        }
+        ses.close()
+    }
+    let total: u64 = 0
+    for x in lat { total += x }
+    lat.sort()
+    let n = lat.len()
+    say("mode=$mode session=$session groups=${grouped.len()} reps=$reps n=$n fallbacks=$fallbacks checksum=$checksum mean_ns=${total / n} p50_ns=${percentile(lat, 50)} p95_ns=${percentile(lat, 95)} max_ns=${lat[n - 1]}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: grouped_probe WORKLOAD SESSION fast|magi REPS")
+            return 2
+        }
+        try {
+            let reps = std.num.parse_u64(args[3]) ?? 1
+            run(args[0], args[1], args[2], std.num.max(reps, 1u64))?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("io error at $path")
+                1
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("malformed at $at")
+                3
+            }
+            incremental_bpe.Error.StaleRevision { .. } => {
+                std.sys.Stdio.eprintln("stale revision")
+                4
+            }
+            incremental_bpe.Error.InvalidBoundary { .. } => {
+                std.sys.Stdio.eprintln("invalid boundary")
+                4
+            }
+            incremental_bpe.Error.Capacity { .. } => {
+                std.sys.Stdio.eprintln("capacity")
+                4
+            }
+            _ => {
+                std.sys.Stdio.eprintln("other error")
+                1
+            }
+        }
+    }
+}

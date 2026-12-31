@@ -4,8 +4,8 @@ namespace incremental_bpe
 // Fast cl100k_base ordinary piece scanner and short-piece BPE over borrowed
 // MAGI4+IDX1 vocabulary and Unicode class slices. This avoids cloning the
 // 40 KiB class table and rebuilding lookup tables on every C ABI call, falling
-// back to magi_tokenizer only when a suffix contains a piece > 24 bytes that
-// misses the direct vocab table or a non-ASCII miss >= 3 bytes.
+// back to magi_tokenizer only when a suffix contains a piece over 128 bytes
+// (see `encode_suffix_fast`).
 
 priv const NONE_ID: u32 = 0xffffffff
 priv const ID_MASK: u64 = 0x3ffff
@@ -310,10 +310,13 @@ priv fn premerged(bytes: [u8], b: [u8], i: u64) -> (u32, u64) {
     (id, len)
 }
 
+// Merge one piece of at most 128 bytes (hence at most 128 byte-tokens) by
+// repeatedly merging its lowest-rank pair. Callers only pass pieces that
+// missed the direct vocab table; pieces over 128 bytes go to magi_tokenizer.
 @inline(never)
 priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
-    let tokens: [u32; 24] = [0; 24]
-    let ranks: [u32; 24] = [0; 24]
+    let tokens: [u32; 128] = [0; 128]
+    let ranks: [u32; 128] = [0; 128]
     let n: u64 = 0
     let i: u64 = 0
     let previous: u64 = 0
@@ -357,41 +360,45 @@ priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
 }
 
 // Try to encode validated UTF-8 `sub` using only borrowed `VocabView` slices.
-// Clears and populates `ids`, `piece_starts`, `token_starts`. Returns `false` if
-// any piece cannot be handled by the short fast-path (caller falls back to
-// `magi_tokenizer` on `sub`).
+// Clears and populates `ids`, `piece_starts`, `token_starts`. Returns `None`
+// when the whole suffix was encoded. On the first piece over 128 bytes,
+// returns `Some(pos)` with the byte offset of that piece in `sub`: the
+// vectors then hold exactly the pieces before `pos`, so a caller can resume
+// encoding the remainder (e.g. with `magi_tokenizer`) without redoing
+// completed work.
 pub fn encode_suffix_fast(
     v: VocabView,
     sub: [u8],
     mut ids: Vec<u32>,
     mut piece_starts: Vec<u64>,
     mut token_starts: Vec<u64>,
-) -> bool {
+) -> Option<u64> {
     ids.clear()
     piece_starts.clear()
     token_starts.clear()
     let pos: u64 = 0
     while pos < sub.len() {
         let end = boundary_cl(v.classes, sub, pos)
-        piece_starts.push(pos)
-        token_starts.push(ids.len())
         let piece = sub[pos..end]
-        if piece.len() <= 128 {
-            let id = table_lookup(v, piece)
-            if id != NONE_ID {
-                ids.push(id)
-            } else if piece.len() == 2 {
-                ids.push(v.single[piece[0].to_u64()])
-                ids.push(v.single[piece[1].to_u64()])
-            } else if piece.len() <= 24 {
-                shifting_short(v, piece, mut ids)
-            } else {
-                return false
-            }
+        if piece.len() > 128 {
+            return Option<u64>.Some(pos)
+        }
+        let id = table_lookup(v, piece)
+        if id != NONE_ID {
+            piece_starts.push(pos)
+            token_starts.push(ids.len())
+            ids.push(id)
+        } else if piece.len() == 2 {
+            piece_starts.push(pos)
+            token_starts.push(ids.len())
+            ids.push(v.single[piece[0].to_u64()])
+            ids.push(v.single[piece[1].to_u64()])
         } else {
-            return false
+            piece_starts.push(pos)
+            token_starts.push(ids.len())
+            shifting_short(v, piece, mut ids)
         }
         pos = end
     }
-    true
+    Option<u64>.None
 }

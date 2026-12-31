@@ -323,6 +323,20 @@ class Session:
                 size = self._size - remove_bytes + len(_unicode(append).encode())
                 if size > self._limit:
                     raise IbpeError(LIMIT)
+            # Size the output buffer to the append up front: replacement IDs
+            # number at most one per suffix byte, so an append-sized buffer
+            # almost always avoids a NEED_SPACE refusal, which would repeat
+            # the whole encode. The restart piece before the edit can still
+            # overflow it for tiny appends; the retry below handles that.
+            if type(append) is str:
+                try:
+                    hint = len(append.encode())
+                except UnicodeEncodeError:
+                    hint = len(append)
+            else:
+                hint = len(append)
+            if hint > len(self._out):
+                self._out = _zeros(hint)
             meta = self._meta
             while True:
                 status = _native.edit(handle, revision, remove_bytes, append, self._out, meta)

@@ -95,6 +95,15 @@ Full re-encoding is not the bar a production system has to beat — a cached tok
 - State has a cost: measured session memory was 5.3–8.0× the initial text size (≈5.6–8.4 MB per 1 MiB session). Use `max_bytes`, `compact()`, or an isolated session (below) where the OS must reclaim memory on close.
 - Correctness behind the timing: 100,000 valid campaign edits plus 342 invalid cuts and 342 stale revisions per profile, 0 mismatches; hosted CI on CPython 3.11–3.14 across Windows x64, macOS Apple Silicon, Linux x86-64 and ARM64.
 
+### Grouped-edit fix (after v0.2.0, on `main`)
+
+The grouped-edit rows above exposed three avoidable defects, now fixed on `main` for the next release (v0.2.0 wheels do not contain the fix):
+
+- The fast path used to abandon the whole suffix to the general encoder at the first piece over 24 bytes — on grouped coding turns that was **every** turn. It now encodes pieces up to 128 bytes on the fast path and *resumes* the general encoder from the first longer piece instead of re-encoding completed pieces.
+- The Python and ctypes wrappers now size the replacement buffer to the append up front, instead of a 256-ID buffer that forced a refused first edit and a full re-encode on the first large edit of a session.
+
+Measured on a generic-CPU build from `main` (same host/method as above): native grouped-edit mean dropped from 110 µs to 58 µs on `coding_1m` and from 32.5 µs to 20.8 µs on `real_1m`, with identical IDs (100,000-edit campaigns per profile, 0 mismatches). Against a prefix cache around the *same* Blood encoder, grouped edits win by **+43% paired median** on both 1 MiB traces. Against the GigaToken-backed cache the grouped gap narrows (sequential harness: coding −81% → −57%, real −50% → −24%) but does not disappear: at ≈2 KiB of new text per grouped request the comparison becomes encoder throughput (Rust vs Blood), not caching strategy. If your frontend batches many edits per request and already embeds GigaToken, keep it for those turns — or send per-edit revisions, where the single-edit rows above apply.
+
 ## Controlling memory
 
 Use `Engine(max_bytes=1048576)` to reject documents above 1 MiB before committing the edit. The default is unlimited. A byte limit covers document size, not process RSS. The same limit is available as `--max-bytes` on the CLI. Use `doc.compact()` after a large rollback to discard spare capacity while keeping revision and IDs. In-process allocators can retain freed pages for reuse.

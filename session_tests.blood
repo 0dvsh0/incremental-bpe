@@ -249,22 +249,59 @@ test "fast vocab view matches magi_tokenizer across fast and fallback paths" {
     let rev: u64 = 0
     for app in fast_appends {
         let opt = fast.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(app), mut out)?
-        assert opt.is_some()
+        match opt {
+            .Done(_) => {}
+            .ResumeAt(_) => { assert false; return }
+        }
         rev += 1
         assert fast.snapshot()? == m.encode_ordinary(fast.text()?)
     }
-    // Long unbroken word (> 24 bytes) triggers fallback cleanly without mutating state first.
+    // Long unbroken word (> 128 bytes) triggers fallback cleanly without mutating state first.
     let fallback_appends = [
-        "supercalifragilisticexpialidociousword",
+        "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
     ]
     for app in fallback_appends {
         let res_fb = fast.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(app), mut out)?
-        assert res_fb.is_none()
+        match res_fb {
+            .ResumeAt(_) => {}
+            .Done(_) => { assert false; return }
+        }
         assert fast.revision()? == rev
         let fb = fast.edit_into_tokenizer(m, rev, 0, std.bytes.of_str(app), mut out)?
         rev += 1
         assert fb.revision == rev
         assert fast.snapshot()? == m.encode_ordinary(fast.text()?)
+    }
+}
+
+test "fast resume after a long piece matches magi_tokenizer" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let v = PreparedVocab.build() ?? { assert false; return }
+    let s = Session.open_fast(v.view_of(), "fn check(x: u32) -> bool {\n") ?? { assert false; return }
+    let out: Vec<u32> = Vec.filled(4096, 0)
+    let rev: u64 = 0
+    // First append mixes fast pieces with a >128-byte piece, so the fast
+    // path stops partway; resuming must produce exactly the magi_tok IDs.
+    let appends = [
+        " ok abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
+        " normal words follow\n    x > 0",
+        "averyverylongunbrokenwordthatexceedstheshortpiecelimit",
+    ]
+    for app in appends {
+        match s.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(app), mut out)? {
+            .Done(r) => assert r.revision == rev + 1,
+            .ResumeAt(pos) => {
+                let r = s.edit_into_tokenizer_resume(m, rev, 0, std.bytes.of_str(app), mut out, pos)?
+                assert r.revision == rev + 1
+            }
+        }
+        rev += 1
+        assert s.snapshot()? == m.encode_ordinary(s.text()?)
+        // A rollback after a resumed edit must restart from the piece tables
+        // the resumed encoding committed.
+        let _ = s.edit_counted(m, rev, 3, "!")?
+        rev += 1
+        assert s.snapshot()? == m.encode_ordinary(s.text()?)
     }
 }
 
