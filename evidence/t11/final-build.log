@@ -1,0 +1,33 @@
+ok: check
+ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0
+ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0
+Built wheel: <build-tmp>/wheels/incremental_bpe-0.2.0-cp311-abi3-linux_x86_64.whl
+INFO:auditwheel.wheel_abi:setting libc to glibc
+
+incremental_bpe-0.2.0-cp311-abi3-linux_x86_64.whl is consistent with
+the following platform tag: "manylinux_2_36_x86_64".
+
+The wheel references external versioned symbols in these
+system-provided shared libraries: libc.so.6 with versions
+{'GLIBC_2.3.2', 'GLIBC_2.14', 'GLIBC_2.2.5', 'GLIBC_2.34',
+'GLIBC_ABI_DT_RELR', 'GLIBC_2.16', 'GLIBC_2.33'}
+
+This constrains the platform tag to "manylinux_2_36_x86_64". In order
+to achieve a more compatible tag, you would need to recompile a new
+wheel from source on a system with earlier versions of these
+libraries, such as a recent manylinux image.
+INFO:auditwheel.main_repair:Repairing incremental_bpe-0.2.0-cp311-abi3-linux_x86_64.whl
+INFO:auditwheel.wheeltools:Previous filename tags: linux_x86_64
+INFO:auditwheel.wheeltools:New filename tags: manylinux_2_36_x86_64
+INFO:auditwheel.wheeltools:Previous WHEEL info tags: cp311-abi3-linux_x86_64
+INFO:auditwheel.wheeltools:New WHEEL info tags: cp311-abi3-manylinux_2_36_x86_64
+INFO:auditwheel.main_repair:
+Fixed-up wheel written to <build-output>/incremental_bpe-0.2.0-cp311-abi3-manylinux_2_36_x86_64.whl
+[08:27:03] 💁 incremental_bpe-0.2.0-cp311-abi3-manylinux_2_36_x86_64.whl: 2
+           extensions scanned; 0 ABI version mismatches and 0 ABI violations
+           found
+ok: built incremental_bpe -> dist/libibpe.so
+d1da00467505e77ed4641d3a8faa65264acbfe6fcd0f6539c004db221c9d6316  ibpe.h
+17595d5b76b4e7aa2e79d3416edc5fc4b46b43fea5bf884cb1422b41cda296e9  incremental_bpe-0.2.0-c-linux-x86_64.tar.gz
+c4099830ef3d3e1b695881fc65371ff86412a76da1a1243d381ed0b0c112fbed  incremental_bpe-0.2.0-cp311-abi3-manylinux_2_36_x86_64.whl
+405cb76769f0aa194c41f5d39fab57fde46cd3a423b28aab37614cd727b91e23  libibpe.so

@@ -36,7 +36,22 @@ def requests(trace):
     return rows
 
 
-def measure(trace, rows, provider, engine, encode):
+def _check(ids, op, where, index, total, every_turn):
+    """Correctness outside the timed region.
+
+    Always check counts. Full digests read the entire ID array between
+    turns, potentially changing the next measurement. Use --check-every-turn
+    to replay the T8 sequential protocol or the light default for both orders.
+    """
+    if every_turn:
+        baseline.check(ids, op, where, True)
+    else:
+        assert len(ids) == op.tokens, where
+        if index % 50 == 49 or index == total - 1:
+            baseline.check(ids, op, where, True)
+
+
+def measure(trace, rows, provider, engine, encode, every_turn=False):
     if provider == "ibpe":
         session = engine.open(trace.init)
         ids = session.snapshot()
@@ -55,7 +70,7 @@ def measure(trace, rows, provider, engine, encode):
         ids.extend(tail)
         times.append(time.process_time_ns() - start)
         assert revision == index + 1
-        baseline.check(ids, op, trace.name, True)
+        _check(ids, op, trace.name, index, len(rows), every_turn)
     if provider == "ibpe":
         assert session.snapshot() == ids
         session.close()
@@ -63,17 +78,15 @@ def measure(trace, rows, provider, engine, encode):
                 request_bytes=sum(len(body) for body, _ in rows), **baseline.summary(times))
 
 
-def measure_interleaved(trace, rows, engine, encode, first, second="cached-giga"):
+def measure_interleaved(trace, rows, engine, encode, first, second="cached-giga", every_turn=False):
     """Both providers on identical turns, alternating who goes first each turn.
 
-    The sequential `measure` runs one provider for all 200 turns, then the
-    other, with a full-ID digest check after every turn. That digest stream
-    (outside the timer) evicts each encoder's lookup tables before the next
-    turn, which penalizes the random-access Blood fast path far more than
-    the Rust-backed cache. Here both providers stay live and take turns on
+    Sequential mode runs one provider for all 200 turns, then the
+    other. Here both providers stay live and take turns on
     the same requests (each timing its own JSON parse + edit + apply, as in
-    `measure`), the running order alternates every turn, and digest checks
-    run outside the timed steps only every 20 turns plus at the end.
+    `measure`), the running order alternates every turn, and correctness
+    checks run outside the timed steps via `_check` (token count per turn,
+    digest every 50 turns and at the end, unless `--check-every-turn`).
     """
     providers = ["ibpe", second] if first == "ibpe" else [second, "ibpe"]
     sessions = {}
@@ -100,9 +113,8 @@ def measure_interleaved(trace, rows, engine, encode, first, second="cached-giga"
             ids[provider].extend(tail)
             times[provider].append(time.process_time_ns() - start)
             assert revision == index + 1
-        if index % 20 == 19 or index == len(rows) - 1:
-            baseline.check(ids["ibpe"], op, trace.name, True)
-            baseline.check(ids[second], op, trace.name, True)
+        _check(ids["ibpe"], op, trace.name, index, len(rows), every_turn)
+        _check(ids[second], op, trace.name, index, len(rows), every_turn)
     assert sessions["ibpe"].snapshot() == ids["ibpe"]
     sessions["ibpe"].close()
     assert ids["ibpe"] == ids[second]
@@ -120,25 +132,40 @@ if __name__ == "__main__":
     parser.add_argument("--interleaved", action="store_true",
                         help="alternate providers turn by turn (see measure_interleaved)")
     parser.add_argument("--second", choices=["cached-giga", "cached-magi"], default="cached-giga",
-                        help="interleaved control: GigaToken-backed cache (default) or "
+                        help="control for either run order: GigaToken-backed cache (default) or "
                              "same-encoder cache around incremental_bpe.Engine.encode")
+    parser.add_argument("--bulk", action="store_true",
+                        help="use GigaToken for eligible Blood suffixes (requires IBPE_TIKTOKEN_FILE)")
+    parser.add_argument("--check-every-turn", action="store_true",
+                        help="full digest check after every turn (original T8 behavior; "
+                             "default is token-count per turn + digest every 50 turns)")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    if args.bulk and args.second != "cached-giga":
+        parser.error("--bulk must be compared with cached-giga")
     traces = workload.load()
-    encode = baseline.full_encoder("gigatoken")
-    with incremental_bpe.Engine(backend="blood") as engine:
+    options = {"bulk_vocab": baseline.TIKTOKEN_FILE} if args.bulk else {}
+    with incremental_bpe.Engine(backend="blood", **options) as engine:
         if args.second == "cached-magi":
             if _np is None:
                 raise SystemExit("cached-magi control requires numpy")
             encode = lambda text: _np.asarray(engine.encode(text), dtype=_np.uint32)  # noqa: E731
+        else:
+            encode = baseline.full_encoder("gigatoken")
         for name in ["coding_1m", "real_1m"]:
             trace = traces[name]
             turns = requests(trace)
             for run in range(args.runs):
+                config = dict(run=run, bulk=args.bulk, interleaved=args.interleaved,
+                              digest_every=1 if args.check_every_turn else 50)
                 if args.interleaved:
                     first = "ibpe" if run % 2 == 0 else args.second
-                    for record in measure_interleaved(trace, turns, engine, encode, first, args.second):
-                        print(json.dumps(dict(run=run, **record)))
+                    for record in measure_interleaved(trace, turns, engine, encode, first, args.second,
+                                                      args.check_every_turn):
+                        print(json.dumps({**config, **record}))
                 else:
-                    providers = ["ibpe", "cached-giga"]
+                    providers = ["ibpe", args.second]
                     for provider in providers[::1 if run % 2 == 0 else -1]:
-                        print(json.dumps(dict(run=run, **measure(trace, turns, provider, engine, encode))))
+                        record = measure(trace, turns, provider, engine, encode, args.check_every_turn)
+                        print(json.dumps({**config, **record}))

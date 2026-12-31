@@ -1,0 +1,31 @@
+Traceback (most recent call last):
+  File "evidence/t11/stress.py", line 34, in <module>
+    print("8 sessions",sum(pool.map(worker,range(8))),"grouped edits, all IDs equal",flush=True)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 619, in result_iterator
+    yield _result_or_cancel(fs.pop())
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 317, in _result_or_cancel
+    return fut.result(timeout)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/usr/lib/python3.12/concurrent/futures/thread.py", line 58, in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "evidence/t11/stress.py", line 29, in worker
+    ids,text=check(s,ids,text,i,stop,part)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "evidence/t11/stress.py", line 13, in check
+    rev,n,tail=session.edit(i,len(text[keep:].encode()),part.encode() if i%2 else part)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<venv>/lib/python3.12/site-packages/incremental_bpe/__init__.py", line 372, in edit
+    encoded = self._bulk(append[cut:])
+              ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<venv>/lib/python3.12/site-packages/gigatoken/_tokenizer.py", line 204, in encode
+    return self._backend.encode(input)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: Already borrowed

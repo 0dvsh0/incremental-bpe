@@ -1,0 +1,39 @@
+test_tiktoken (__main__.Differential.test_tiktoken) ... ok
+test_mixed_edits (__main__.GroupedEdits.test_mixed_edits) ... ok
+test_refusals (__main__.GroupedEdits.test_refusals) ... ok
+test_shared_bulk_encoder (__main__.GroupedEdits.test_shared_bulk_encoder) ... ok
+test_unicode_fallback (__main__.GroupedEdits.test_unicode_fallback) ... ok
+test_cli (__main__.PublicAPI.test_cli) ... ok
+test_codec (__main__.PublicAPI.test_codec) ... ok
+test_incremental_fences (__main__.PublicAPI.test_incremental_fences) ... ok
+test_isolation (__main__.PublicAPI.test_isolation) ... ok
+test_lifetime (__main__.PublicAPI.test_lifetime) ... ok
+test_limits_and_compaction (__main__.PublicAPI.test_limits_and_compaction) ... ok
+test_markers (__main__.PublicAPI.test_markers) ... ok
+test_races (__main__.PublicAPI.test_races) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 14.716s
+
+OK
+{"profile": "cl100k_base", "success": 100000, "boundary": 342, "stale": 342, "mismatches": 0}
+{"profile": "o200k_base", "success": 100000, "boundary": 342, "stale": 342, "mismatches": 0}
+{"independent_empty_patches": true, "received": []}
+{"opens": 16000, "workers": 8, "switch_interval": 0.005, "unique_handles": 16000, "wrong": 0, "errors": 0}
+{"independent_empty_patches": true, "received": []}
+{"opens": 16000, "workers": 8, "switch_interval": 9.999999999999999e-06, "unique_handles": 16000, "wrong": 0, "errors": 0}
+{"independent_empty_patches": true, "received": []}
+{"opens": 16000, "workers": 8, "switch_interval": 0.005, "unique_handles": 16000, "wrong": 0, "errors": 0}
+{"independent_empty_patches": true, "received": []}
+{"opens": 16000, "workers": 8, "switch_interval": 9.999999999999999e-06, "unique_handles": 16000, "wrong": 0, "errors": 0}
+ctypes smoke: ok (abi 3; trap surfaced: trapped Blood trap 9: trap: assertion_failed in incremental_bpe:incremental_bpe.capi.ibpe_engine_new (expr -1))
+{'steps': 5376, 'need_space': 5376, 'stale': 5376, 'mismatches': 0}
+wheel module: <venv>/lib/python3.12/site-packages/incremental_bpe
+long session real_64k: edits=10000 patches identical through C ABI and PyBlood; oracle mismatches=0; final_tokens=244948; direct tiktoken comparisons=10
+open/edit/close x10000 (4 KiB sessions): rss_before=133852 KiB rss_after=133852 KiB delta=0 KiB
+10000 rejected edits: rss delta=0 KiB
+50 engine new/free cycles with a surviving session: rss delta=0 KiB
+8 threads, independent sessions, 2000 edits each: all match tiktoken
+8 racing writers on one session: {'applied': 106, 'busy': 584, 'stale': 110}; revision and IDs match the applied edits
+live sessions opened before refusal: 65534 (limit tried 300000, refusal status 9)
+consumer test: ok

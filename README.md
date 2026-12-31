@@ -102,7 +102,31 @@ The grouped-edit rows above exposed three avoidable defects, now fixed on `main`
 - The fast path used to abandon the whole suffix to the general encoder at the first piece over 24 bytes — on grouped coding turns that was **every** turn. It now encodes pieces up to 128 bytes on the fast path and *resumes* the general encoder from the first longer piece instead of re-encoding completed pieces.
 - The Python and ctypes wrappers now size the replacement buffer to the append up front, instead of a 256-ID buffer that forced a refused first edit and a full re-encode on the first large edit of a session.
 
-Measured on a generic-CPU build from `main` (same host/method as above): native grouped-edit mean dropped from 110 µs to 58 µs on `coding_1m` and from 32.5 µs to 20.8 µs on `real_1m`, with identical IDs (100,000-edit campaigns per profile, 0 mismatches). Against a prefix cache around the *same* Blood encoder, grouped edits win by **+43% paired median** on both 1 MiB traces. Against the GigaToken-backed cache the grouped gap narrows (sequential harness: coding −81% → −57%, real −50% → −24%) but does not disappear: at ≈2 KiB of new text per grouped request the comparison becomes encoder throughput (Rust vs Blood), not caching strategy. If your frontend batches many edits per request and already embeds GigaToken, keep it for those turns — or send per-edit revisions, where the single-edit rows above apply.
+In the original generic-CPU runs, mean native grouped-edit time fell from 110 to 58 µs on `coding_1m` and from 32.5 to 20.8 µs on `real_1m`. Both 100,000-edit correctness campaigns passed.
+
+The two Python controls answer different questions. The interleaved comparison reported about 43% lower grouped CPU against a prefix cache that calls `Engine.encode` for each chunk. Each call includes starting and closing a native session. Against the GigaToken-backed cache, the sequential comparison still used 57% more CPU on synthetic edits and 24% more on CPython source. Neither comparison isolates raw encoder speed. Keep a deployed GigaToken cache for batched requests until representative replay supports a switch. Sending 20 individual requests changes total transport and parsing costs.
+
+### Optional grouped edits on main
+
+The native Python wheel can use GigaToken 0.11.0 for large ordinary `cl100k_base` appends. Build the current checkout following [CONTRIBUTING.md](CONTRIBUTING.md). The published v0.2.0 wheels predate this feature. Install `gigatoken==0.11.0` separately and point `IBPE_TIKTOKEN_FILE` at a trusted local copy of the original `cl100k_base.tiktoken` file. The loader checks its SHA-256. The default engine remains standalone.
+
+```python
+import os
+from incremental_bpe import Engine
+
+with Engine(backend="blood", bulk_vocab=os.environ["IBPE_TIKTOKEN_FILE"]) as engine:
+    with engine.open("start") as doc:
+        ids = doc.snapshot()
+        rev, keep, tail = doc.edit(0, 0, " testing grouped edits. " * 100)
+        ids[keep:] = tail
+        assert ids == doc.snapshot()
+```
+
+For appends of at least 512 bytes, the adapter looks for a safe split near the beginning and sends the rest to GigaToken in one call. Blood handles the join with the old document, validates the edit and commits the patch with sparse restart points. Inputs without a suitable split and Unicode ranges with known tokenizer disagreements take the Blood path. Small edits also run in Blood. Marker-enabled sessions, portable Python, full re-encoding and o200k do not support this option.
+
+In a local Linux x86-64 replay of 20 edits per request, the hybrid saved 38.2% mean CPU on synthetic coding text and 18.7% on CPython source against the 512-byte GigaToken cache. The eight-run paired medians cover warm sessions with alternating provider order and 200 revisioned requests per run. A separate sequential run with a digest after every turn showed only 3.9% lower source CPU and 2.1% higher source p95. The standalone Blood path remained slower on grouped edits. One engine serializes access to its shared GigaToken encoder. Concurrent throughput has yet to be measured. The benchmark data, correctness checks and replay commands are in the [grouped-edit evaluation](evidence/t11/README.md).
+
+The optional C entry point `ibpe_edit_bulk` accepts **trusted canonical token IDs only**. It checks the cut, ID range and aggregate byte length when consuming the supplied span. It cannot certify that the IDs are the correct BPE encoding of the bytes. Use `ibpe_edit` for untrusted input. Never take token IDs for the bulk call from an external client.
 
 ## Controlling memory
 

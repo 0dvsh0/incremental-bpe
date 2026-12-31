@@ -305,6 +305,44 @@ test "fast resume after a long piece matches magi_tokenizer" {
     }
 }
 
+test "bulk checkpoint lengths agree with every cl100k vocabulary offset" {
+    let v = PreparedVocab.build() ?? { assert false; return }
+    let lengths = v.bytes[v.bytes.len() - 100256..]
+    for id in 0..100256u64 {
+        let at = v.offsets_at + id * 4
+        let start = std.bytes.load_u32_le(v.bytes, at)
+        let end = std.bytes.load_u32_le(v.bytes, at + 4)
+        assert end > start && end - start == lengths[id].to_u32()
+    }
+}
+
+test "piece cache matches magi_tokenizer on repeated large edits" {
+    let m = magi_tokenizer.Tokenizer.for_encoding(.Cl100kBase)?
+    let v = PreparedVocab.build() ?? { assert false; return }
+    let s = Session.open_fast(v.view_of(), "start") ?? { assert false; return }
+    let out: Vec<u32> = Vec.filled(8192, 0)
+    let rev: u64 = 0
+    let b = std.text.Builder.with_capacity(1024)
+    for _ in 0..40 { b.push_str("hello world token 12345 ") }
+    let big = b.finish()
+    // Repeated large appends (>512-byte suffixes allocate the piece cache)
+    // interleaved with rollbacks must always match a full magi encode.
+    for _ in 0..3 {
+        match s.edit_into_fast(v.view_of(), rev, 0, std.bytes.of_str(big), mut out)? {
+            .Done(r) => assert r.revision == rev + 1,
+            .ResumeAt(pos) => {
+                let r = s.edit_into_tokenizer_resume(m, rev, 0, std.bytes.of_str(big), mut out, pos)?
+                assert r.revision == rev + 1
+            }
+        }
+        rev += 1
+        assert s.snapshot()? == m.encode_ordinary(s.text()?)
+        let _ = s.edit_counted(m, rev, 100, " tail")?
+        rev += 1
+        assert s.snapshot()? == m.encode_ordinary(s.text()?)
+    }
+}
+
 test "o200k restarts after preserved spaces and handles edits without a fence" {
     let m = magi_tokenizer.Tokenizer.for_encoding(.O200kBase)?
     let s = Session.open(m, "the API can'")

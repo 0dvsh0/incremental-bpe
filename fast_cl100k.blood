@@ -284,6 +284,46 @@ priv fn pair_rank(v: VocabView, left: u32, right: u32) -> u32 {
     }
 }
 
+// Session memo for `pair_rank`: token-pair -> merged id (NONE_ID also cached).
+// The pairs table is 4 MiB of random-access probes; merged-pair results are
+// pure functions of the two token ids (immutable vocabulary), so a small
+// direct-mapped memo stays L2-hot across edits of a session. Key match is
+// exact (filled entries carry a sentinel bit), so collisions only evict.
+@derive(Copy)
+pub struct PairEntry {
+    pub key: u64
+    pub merged: u32
+}
+
+priv const PAIR_BITS: u64 = 12
+priv const PAIR_SLOTS: u64 = 1 << PAIR_BITS
+priv const PAIR_FILLED: u64 = 0x8000000000000000
+
+@inline(always)
+@overflow(wrap)
+priv fn pair_slot(key: u64) -> u64 {
+    let z = (key + 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    (z ^ (z >> 31)) & (PAIR_SLOTS - 1)
+}
+
+@inline(always)
+priv fn pair_rank_cached(v: VocabView, left: u32, right: u32, mut pairs: Vec<PairEntry>) -> u32 {
+    if pairs.len() == 0 {
+        return pair_rank(v, left, right)
+    }
+    let key = (left.to_u64() << 32) | right.to_u64()
+    let slot = pair_slot(key)
+    let filled = key | PAIR_FILLED
+    let entry = pairs[slot]
+    if entry.key == filled {
+        return entry.merged
+    }
+    let merged = pair_rank(v, left, right)
+    pairs[slot] = PairEntry { key: filled, merged }
+    return merged
+}
+
 @inline(always)
 priv fn premerged(bytes: [u8], b: [u8], i: u64) -> (u32, u64) {
     let lead = b[i]
@@ -314,7 +354,7 @@ priv fn premerged(bytes: [u8], b: [u8], i: u64) -> (u32, u64) {
 // repeatedly merging its lowest-rank pair. Callers only pass pieces that
 // missed the direct vocab table; pieces over 128 bytes go to magi_tokenizer.
 @inline(never)
-priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
+priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>, mut pairs: Vec<PairEntry>) {
     let tokens: [u32; 128] = [0; 128]
     let ranks: [u32; 128] = [0; 128]
     let n: u64 = 0
@@ -353,10 +393,53 @@ priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
             tokens[j] = tokens[j + 1]
             ranks[j] = ranks[j + 1]
         }
-        if at > 0 { ranks[at - 1] = pair_rank(v, tokens[at - 1], best) }
-        if at + 1 < n { ranks[at] = pair_rank(v, best, tokens[at + 1]) }
+        if at > 0 { ranks[at - 1] = pair_rank_cached(v, tokens[at - 1], best, mut pairs) }
+        if at + 1 < n { ranks[at] = pair_rank_cached(v, best, tokens[at + 1], mut pairs) }
     }
     for j in 0..n { out.push(tokens[j]) }
+}
+
+// Per-session piece -> token-ids cache for `encode_suffix_fast`, consulted
+// only for pieces that miss the direct vocab table (where the expensive
+// merge loop would otherwise run). Pieces are pre-tokenizer segments; their
+// BPE tokenization is a pure function of the piece bytes (vocabulary is
+// immutable per engine), so cached results stay valid across edits and
+// rollbacks. A hit requires the stored fingerprint and length to match
+// *and* an exact byte comparison against the arena copy, so hash collisions
+// can only cost a miss, never a wrong answer. An empty `entries` vector
+// disables the cache (open-time encoding, small suffixes).
+@derive(Copy)
+pub struct PieceEntry {
+    pub tag: u64
+    pub piece_off: u32
+    pub piece_len: u32
+    pub tok_off: u32
+    pub tok_len: u32
+}
+
+pub struct PieceCache {
+    pub entries: Vec<PieceEntry>
+    pub arena: Vec<u8>
+    pub toks: Vec<u32>
+    pub pairs: Vec<PairEntry>
+}
+
+priv const PC_BITS: u64 = 11
+priv const PC_SLOTS: u64 = 1 << PC_BITS
+priv const PC_ARENA_CAP: u64 = 65536
+priv const PC_TOKEN_CAP: u64 = 32768
+
+pub fn PieceCache.empty() -> PieceCache {
+    PieceCache { entries: [], arena: [], toks: [], pairs: [] }
+}
+
+pub fn PieceCache.allocate() -> PieceCache {
+    PieceCache {
+        entries: Vec.filled(PC_SLOTS, PieceEntry { tag: 0, piece_off: 0, piece_len: 0, tok_off: 0, tok_len: 0 }),
+        arena: Vec.with_capacity(PC_ARENA_CAP),
+        toks: Vec.with_capacity(PC_TOKEN_CAP),
+        pairs: Vec.filled(PAIR_SLOTS, PairEntry { key: 0, merged: 0 }),
+    }
 }
 
 // Try to encode validated UTF-8 `sub` using only borrowed `VocabView` slices.
@@ -365,18 +448,21 @@ priv fn shifting_short(v: VocabView, b: [u8], mut out: Vec<u32>) {
 // returns `Some(pos)` with the byte offset of that piece in `sub`: the
 // vectors then hold exactly the pieces before `pos`, so a caller can resume
 // encoding the remainder (e.g. with `magi_tokenizer`) without redoing
-// completed work.
+// completed work. Pieces already in `cache` (when allocated) are emitted
+// from the cache and newly encoded pieces are inserted.
 pub fn encode_suffix_fast(
     v: VocabView,
     sub: [u8],
     mut ids: Vec<u32>,
     mut piece_starts: Vec<u64>,
     mut token_starts: Vec<u64>,
+    mut cache: PieceCache,
 ) -> Option<u64> {
     ids.clear()
     piece_starts.clear()
     token_starts.clear()
     let pos: u64 = 0
+    let cache_on: bool = cache.entries.len() > 0
     while pos < sub.len() {
         let end = boundary_cl(v.classes, sub, pos)
         let piece = sub[pos..end]
@@ -394,9 +480,57 @@ pub fn encode_suffix_fast(
             ids.push(v.single[piece[0].to_u64()])
             ids.push(v.single[piece[1].to_u64()])
         } else {
-            piece_starts.push(pos)
-            token_starts.push(ids.len())
-            shifting_short(v, piece, mut ids)
+            // Table miss: consult the piece cache before paying for merges.
+            let hit: bool = false
+            let fp: u64 = 0
+            if cache_on {
+                fp = fingerprint(piece)
+                if fp != 0 {
+                    let entry = cache.entries[slot_at(fp, PC_BITS)]
+                    if entry.tag == fp && entry.piece_len.to_u64() == piece.len() {
+                        let off = entry.piece_off.to_u64()
+                        if std.bytes.eq(cache.arena[off..off + piece.len()], piece) {
+                            piece_starts.push(pos)
+                            token_starts.push(ids.len())
+                            let t_off = entry.tok_off.to_u64()
+                            let t_end = t_off + entry.tok_len.to_u64()
+                            for t in cache.toks[t_off..t_end] {
+                                ids.push(t)
+                            }
+                            hit = true
+                        }
+                    }
+                }
+            }
+            if !hit {
+                let tok_start: u64 = ids.len()
+                piece_starts.push(pos)
+                token_starts.push(ids.len())
+                shifting_short(v, piece, mut ids, mut cache.pairs)
+                if cache_on && fp != 0 {
+                    // Bound both payloads. Invalidate old offsets before reuse.
+                    if cache.arena.len() + piece.len() > PC_ARENA_CAP ||
+                        cache.toks.len() + (ids.len() - tok_start) > PC_TOKEN_CAP {
+                        for i in 0..PC_SLOTS { cache.entries[i].tag = 0 }
+                        cache.arena.clear()
+                        cache.toks.clear()
+                    }
+                    let slot = slot_at(fp, PC_BITS)
+                    cache.entries[slot] = PieceEntry {
+                        tag: fp,
+                        piece_off: cache.arena.len().to_u32(),
+                        piece_len: piece.len().to_u32(),
+                        tok_off: cache.toks.len().to_u32(),
+                        tok_len: (ids.len() - tok_start).to_u32(),
+                    }
+                    for b in piece {
+                        cache.arena.push(b)
+                    }
+                    for t in ids[tok_start..] {
+                        cache.toks.push(t)
+                    }
+                }
+            }
         }
         pos = end
     }

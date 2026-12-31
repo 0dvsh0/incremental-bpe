@@ -51,6 +51,18 @@ python scripts/replay_workload.py
 python scripts/audit_cached_baseline.py --verify
 python scripts/audit_cached_baseline.py --block 512 --runs 5 > comparison.jsonl
 python scripts/serving_replay.py --runs 5 > revisioned.jsonl
+python scripts/serving_replay.py --runs 5 --interleaved --second cached-giga > grouped-giga.jsonl
+python scripts/serving_replay.py --runs 5 --interleaved --second cached-magi > grouped-blood.jsonl
 ```
+
+For the opt-in grouped path use a local native build, the pinned GigaToken version above and the same vocabulary as the baseline. Run the optional regression class explicitly. Confirm the tests executed without skips.
+
+```sh
+python -I tests/test_public.py GroupedEdits -v
+python scripts/serving_replay.py --bulk --interleaved --runs 8 > bulk-paired.jsonl
+python scripts/serving_replay.py --bulk --check-every-turn --runs 8 > bulk-sequential.jsonl
+```
+
+Grouped replay coalesces 20 edits per JSON request. The default checks token counts on each request and full digests every 50 requests and at the end. With `--check-every-turn` it hashes after each request, as in the old sequential protocol. Interleaving alternates provider order each turn. Compare identical modes and digest intervals. Both controls use a 512-byte minimum spacing. The Blood control pays for starting and closing a new session for each encoded chunk. On historical commit 3fe5abc, use interleaving for `--second cached-magi` since that checkout always labels the sequential control cached-giga.
 
 Report paired results for the same workload and machine. Keep cold open, patch application and full frontend timing separate. Record the wheel hash, Python and compiler versions and input provenance. Include regressions and raw repeated runs. For a bug report, provide a minimal synthetic reproduction, expected and actual IDs, platform, profile and backend. Keep sensitive inputs and traces private.

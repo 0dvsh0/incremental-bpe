@@ -190,6 +190,94 @@ class PublicAPI(unittest.TestCase):
         self.assertEqual(e, {"text": "hello"})
 
 
+@unittest.skipUnless(os.getenv("IBPE_TIKTOKEN_FILE") and not bpe._PORTABLE,
+                     "requires local cl100k vocabulary and native wheel")
+class GroupedEdits(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+        if importlib.util.find_spec("gigatoken") is None:
+            self.skipTest("requires gigatoken 0.11.0")
+        self.path = os.environ["IBPE_TIKTOKEN_FILE"]
+
+    def test_refusals(self):
+        for opts in (dict(profile="o200k_base"), dict(allowed_special="all"),
+                     dict(incremental=False)):
+            with self.assertRaises(ValueError):
+                bpe.Engine(bulk_vocab=self.path, **opts)
+        with self.assertRaises(ValueError):
+            bpe.Engine(bulk_vocab=__file__)
+        with bpe.Engine(bulk_vocab=self.path, max_bytes=2048) as e, e.open("\u00e9") as s:
+            before = s.snapshot()
+            for status, rev, n, data in [
+                    (bpe.STALE_REVISION, 1, 0, b"ab " * 200),
+                    (bpe.INVALID_BOUNDARY, 0, 1, b"ab " * 200),
+                    (bpe.INVALID_UTF8, 0, 0, b"ab " * 200 + b"\xff"),
+                    (bpe.LIMIT, 0, 0, b"ab " * 800)]:
+                with self.assertRaises(bpe.IbpeError) as exc:
+                    s.edit(rev, n, data)
+                self.assertEqual(exc.exception.status, status)
+                self.assertEqual(s.snapshot_with_revision(), (0, before))
+            # Force invalid IDs to prove the accelerated path actually ran.
+            saved = s._bulk
+            s._bulk = lambda text: bpe.array("I", [100256])
+            with self.assertRaises(bpe.IbpeError) as exc:
+                s.edit(0, 0, "ab " * 200)
+            self.assertEqual(exc.exception.status, bpe.INTERNAL)
+            self.assertEqual(s.snapshot_with_revision(), (0, before))
+            s._bulk = saved
+            s.edit(0, 0, "ab " * 200)
+            self.assertEqual(s.snapshot(), e.encode("\u00e9" + "ab " * 200))
+
+    def test_shared_bulk_encoder(self):
+        import tiktoken
+        ref = tiktoken.get_encoding("cl100k_base")
+        ready = Barrier(8)
+        with bpe.Engine(bulk_vocab=self.path) as engine:
+            def writer(n):
+                data = ("key %d x=y+1\n" % n) * 300
+                expected = ref.encode_ordinary(data)
+                with engine.open() as s:
+                    ready.wait(timeout=20)
+                    for i in range(30):
+                        s.edit(i, len(data) if i else 0, data)
+                        self.assertEqual(s.snapshot().tolist(), expected)
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(writer, range(8)))
+
+    def test_unicode_fallback(self):
+        import tiktoken
+        ref = tiktoken.get_encoding("cl100k_base")
+        with bpe.Engine(bulk_vocab=self.path) as engine:
+            for cp in (0x88f, 0xc5c, 0xcdc, 0xa7ce, 0x10940, 0x11de0, 0x332d8):
+                data = "a " * 260 + chr(cp) + "_a"
+                with engine.open() as session:
+                    session.edit(0, 0, data)
+                    self.assertEqual(session.snapshot().tolist(), ref.encode_ordinary(data))
+
+    def test_mixed_edits(self):
+        import tiktoken
+        ref = tiktoken.get_encoding("cl100k_base")
+        rng = random.Random(31071)
+        atoms = ["'re", "'S", "  ", "X", "\u00e9", "\n", "\t", "1234", "__", "\u4e2d", "a ",
+                 "a1", "a?", "\u0301", "<|endoftext|>", "rocket \U0001f680", "\x00"]
+        text = "can't"
+        with bpe.Engine(bulk_vocab=self.path) as e, e.open(text) as s:
+            ids = s.snapshot()
+            for i in range(400):
+                if i % 8 == 0:
+                    s.compact()
+                stop = rng.randrange(len(text) + 1) if i % 3 else len(text)
+                part = "".join(rng.choices(atoms, k=[1, 230, 400, 0][i % 4]))
+                tail = part.encode() if i % 5 else part
+                rev, keep, patch = s.edit(i, len(text[stop:].encode()), tail)
+                text = text[:stop] + part
+                self.assertEqual(rev, i+1)
+                self.assertLessEqual(keep, len(ids))
+                ids = ids[:keep] + patch
+                self.assertEqual(ids, s.snapshot())
+                self.assertEqual(ids.tolist(), ref.encode_ordinary(text), i)
+
+
 class Differential(unittest.TestCase):
     def test_tiktoken(self):
         import tiktoken

@@ -48,7 +48,7 @@ pub struct EditInfo {
 pub struct Session {
     priv buf: std.bytes.Bytes
     priv ids: Vec<u32>
-    // piece_starts[i] is the byte offset where piece i begins.
+    // Restart offsets are piece boundaries. A bulk span may group many pieces.
     // piece_token_starts[i] is the token index where piece i begins.
     priv piece_starts: Vec<u64>
     priv piece_token_starts: Vec<u64>
@@ -56,6 +56,10 @@ pub struct Session {
     priv scratch_ids: Vec<u32>
     priv scratch_piece_starts: Vec<u64>
     priv scratch_token_starts: Vec<u64>
+    // Piece->tokens cache for large suffix edits (grouped turns). Allocated
+    // lazily on the first edit whose prepared suffix exceeds 512 bytes, so
+    // single small edits and open-time encoding never pay for it.
+    priv pc: PieceCache
     priv revision: u64
     priv closed: bool
 }
@@ -237,6 +241,7 @@ pub fn Session.open(m: magi_tokenizer.Tokenizer, text: str) -> Session {
         scratch_ids: Vec.with_capacity(64)
         scratch_piece_starts: Vec.with_capacity(64)
         scratch_token_starts: Vec.with_capacity(64)
+        pc: PieceCache.empty()
         revision: 0
         closed: false
     }
@@ -248,7 +253,8 @@ pub fn Session.open_fast(v: VocabView, text: str) -> Option<Session> {
     let ids: Vec<u32> = Vec.with_capacity(text.len() / 3 + 4)
     let piece_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
     let piece_token_starts: Vec<u64> = Vec.with_capacity(text.len() / 4 + 4)
-    if encode_suffix_fast(v, std.bytes.of_str(text), mut ids, mut piece_starts, mut piece_token_starts) is .Some(_) {
+    let no_cache: PieceCache = PieceCache.empty()
+    if encode_suffix_fast(v, std.bytes.of_str(text), mut ids, mut piece_starts, mut piece_token_starts, mut no_cache) is .Some(_) {
         return Option<Session>.None
     }
     let buf = std.bytes.Bytes.with_capacity(text.len())
@@ -262,6 +268,7 @@ pub fn Session.open_fast(v: VocabView, text: str) -> Option<Session> {
         scratch_ids: Vec.with_capacity(64)
         scratch_piece_starts: Vec.with_capacity(64)
         scratch_token_starts: Vec.with_capacity(64)
+        pc: PieceCache.empty()
         revision: 0
         closed: false
     })
@@ -318,6 +325,7 @@ pub fn Session.close(mut s: Session) {
     s.scratch_ids = []
     s.scratch_piece_starts = []
     s.scratch_token_starts = []
+    s.pc = PieceCache.empty()
 }
 
 // Repack a live document after rollback. The allocator may keep pages
@@ -333,6 +341,7 @@ pub fn Session.compact(mut s: Session) {
     s.scratch_ids = []
     s.scratch_piece_starts = []
     s.scratch_token_starts = []
+    s.pc = PieceCache.empty()
 }
 
 priv fn Session.validate_edit(s: Session, revision: u64, remove_bytes: u64) -> u64 fails { Error } {
@@ -467,17 +476,88 @@ pub fn Session.edit_into_fast(
     append: [u8],
     mut replacement_out: [u32],
 ) -> FastEdit fails { Error } {
+    s.edit_with_bulk(v, revision, remove_bytes, append, 0, [], mut replacement_out)?
+}
+
+// A cl100k letter run (including a contraction) cannot consume a following
+// ASCII nonletter. The cut survives future edits while that guard is kept.
+// Rolling back the guard restarts in the preceding span via keep_bytes - 1.
+priv fn letter_cut(b: [u8], i: u64) -> bool {
+    if i == 0 || i >= b.len() || b[i] >= 128 { return false }
+    let left = b[i - 1] | 32
+    let right = b[i] | 32
+    left >= 'a' && left <= 'z' && (right < 'a' || right > 'z')
+}
+
+// The optional external encoder supplies ordinary cl100k IDs for append[cut..].
+// Blood owns revision checks, the join across the old document, and commit.
+// A zero cut selects the regular fast path. Nothing is committed on refusal.
+pub fn Session.edit_with_bulk(
+    mut s: Session,
+    v: VocabView,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    cut: u64,
+    bulk: [u32],
+    mut replacement_out: [u32],
+) -> FastEdit fails { Error } {
     let keep_bytes = s.validate_edit(revision, remove_bytes)?
     let prep = Session.prepare_suffix(mut s, keep_bytes, append, false)
+    let end = s.scratch_buf.len()
+    if cut > 0 {
+        if !letter_cut(append, cut) || bulk.is_empty() || bulk.len() > append.len() - cut {
+            fail .StorageCorrupt
+        }
+        end = end - append.len() + cut
+    }
+    // Allocate the piece cache lazily for large suffixes (grouped turns with
+    // hundreds of repeated pieces); small suffixes keep the direct path.
+    if s.pc.entries.len() == 0 && end > 512 {
+        s.pc = PieceCache.allocate()
+    }
     match encode_suffix_fast(
         v,
-        s.scratch_buf.view_of(),
+        s.scratch_buf.view_of()[..end],
         mut s.scratch_ids,
         mut s.scratch_piece_starts,
         mut s.scratch_token_starts,
+        mut s.pc,
     ) {
         .Some(fail_pos) => return FastEdit.ResumeAt(fail_pos),
         .None => {}
+    }
+    if cut > 0 {
+        s.scratch_piece_starts.push(end)
+        s.scratch_token_starts.push(s.scratch_ids.len())
+        // Coarse checkpoints avoid full-group work on a later rollback.
+        // The last eligible cut also keeps the next tiny append cheap.
+        let at = cut
+        let checkpoint = cut
+        let last_byte = cut
+        let last_token = s.scratch_ids.len()
+        let lengths = v.bytes[v.bytes.len() - 100256..]
+        for id in bulk {
+            if id >= 100256 { fail .StorageCorrupt }
+            if at >= checkpoint + 64 || at + 64 >= append.len() {
+                if letter_cut(append, at) {
+                    last_byte = at
+                    last_token = s.scratch_ids.len()
+                    if at >= checkpoint + 64 {
+                        s.scratch_piece_starts.push(end + at - cut)
+                        s.scratch_token_starts.push(last_token)
+                        checkpoint = at
+                    }
+                }
+            }
+            at += lengths[id.to_u64()].to_u64()
+            s.scratch_ids.push(id)
+        }
+        if at != append.len() { fail .StorageCorrupt }
+        if last_byte > checkpoint {
+            s.scratch_piece_starts.push(end + last_byte - cut)
+            s.scratch_token_starts.push(last_token)
+        }
     }
     let committed = Session.commit_scratch(
         mut s, prep.cand, prep.r, prep.j, keep_bytes, append, replacement_out.len(),

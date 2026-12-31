@@ -1,0 +1,10 @@
+consumer <venv>/lib/python3.12/site-packages/incremental_bpe/__init__.py tiktoken 0.12.0
+coding_4k 10000 edit digests OK, additional full tiktoken matches 0
+coding_64k 10000 edit digests OK, additional full tiktoken matches 0
+coding_1m 10000 edit digests OK, additional full tiktoken matches 64
+real_64k 10000 edit digests OK, additional full tiktoken matches 0
+real_1m 10000 edit digests OK, additional full tiktoken matches 64
+short_prompt 10000 edit digests OK, additional full tiktoken matches 0
+pathological_periodic 1000 edit digests OK, additional full tiktoken matches 0
+pathological_word 1000 edit digests OK, additional full tiktoken matches 0
+pathological_whitespace 1000 edit digests OK, additional full tiktoken matches 0

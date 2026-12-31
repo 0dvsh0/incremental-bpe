@@ -82,6 +82,37 @@ def _validate_edit(revision, remove):
         raise IbpeError(INVALID_BOUNDARY)
 
 
+# Split after an ASCII letter before an ASCII nonletter. The leading
+# fragment stays with Blood, which knows the previous document boundary.
+_BULK_CUT = re.compile(rb"[a-zA-Z](?=[^a-zA-Z\x80-\xff])")
+_CL100K_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+
+
+def _bulk_encoder(path):
+    import hashlib
+    from importlib.metadata import version
+    from pathlib import Path
+
+    if not hasattr(_native, "edit_bulk"):
+        raise RuntimeError("reinstall a native wheel with bulk edit support")
+    if hashlib.sha256(Path(path).read_bytes()).hexdigest() != _CL100K_SHA256:
+        raise ValueError("bulk_vocab must be the pinned cl100k_base.tiktoken file")
+    import gigatoken
+    if version("gigatoken") != "0.11.0":
+        raise RuntimeError("bulk edits require gigatoken==0.11.0")
+    encode = gigatoken.Tokenizer.from_tiktoken(
+        str(path), pretokenizer="cl100k", special_tokens={}).encode
+    # GigaToken 0.11.0 takes an exclusive borrow during encode. Sessions
+    # have separate locks, so protect this shared encoder at engine scope.
+    lock = Lock()
+
+    def encode_bulk(data):
+        with lock:
+            return encode(data)
+
+    return encode_bulk
+
+
 class _Codec:
     """A strong local reference keeps the engine live across overlapping calls."""
 
@@ -100,6 +131,7 @@ class _Codec:
             raise ValueError("unknown special token for this profile")
         self.markers = _SPECIAL[profile]
         self.pattern = re.compile("|".join(map(re.escape, sorted(self.allowed)))) if self.allowed else None
+        self.bulk = None
         self.reference = None
         if backend == "tiktoken":
             if _PORTABLE:
@@ -147,7 +179,7 @@ class _Codec:
             elif status != OK:
                 raise IbpeError(status)
             else:
-                return Session(meta[0], meta[1], self.limit, size), ids
+                return Session(meta[0], meta[1], self.limit, size, self.bulk), ids
 
     def ordinary(self, text):
         if self.reference is not None:
@@ -204,17 +236,23 @@ class Engine:
 
     def __init__(self, profile: str = "cl100k_base", *, backend: str = "auto",
                  allowed_special: Iterable[str] = (), max_bytes: int | None = None,
-                 incremental: bool = True):
+                 incremental: bool = True, bulk_vocab: str | None = None):
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
             raise ValueError("max_bytes must be a nonnegative integer or None")
         if type(incremental) is not bool:
             raise TypeError("incremental must be a boolean")
         if backend == "auto":
             backend = "tiktoken" if _PORTABLE else "blood"
+        self._bulk_vocab = str(bulk_vocab) if bulk_vocab is not None else None
         self._profile = profile
         self._backend = backend
         self._lock = Lock()
         self._codec = _Codec(profile, backend, allowed_special, max_bytes, incremental)
+        if bulk_vocab is not None:
+            if (backend != "blood" or profile != "cl100k_base"
+                    or not incremental or self._codec.allowed):
+                raise ValueError("bulk edits require ordinary incremental Blood cl100k_base")
+            self._codec.bulk = _bulk_encoder(bulk_vocab)
 
     @property
     def profile(self) -> str:
@@ -239,7 +277,7 @@ class Engine:
             value.encode()
             return IsolatedSession(dict(profile=self.profile, backend=self.backend,
                                         allowed_special=sorted(codec.allowed), max_bytes=codec.limit,
-                                        incremental=codec.incremental), value)
+                                        incremental=codec.incremental, bulk_vocab=self._bulk_vocab), value)
         if codec.reference is not None or codec.pattern or not codec.incremental:
             return _SegmentSession(codec, text)
         return codec.start(text)[0]
@@ -278,7 +316,8 @@ class Engine:
 
 
 class Session:
-    def __init__(self, handle: int, initial_tokens: int = 0, limit=None, size=0):
+    def __init__(self, handle: int, initial_tokens: int = 0, limit=None, size=0, bulk=None):
+        self._bulk = bulk
         self._limit = limit
         self._size = size
         self._handle: int | None = handle
@@ -328,18 +367,24 @@ class Session:
             # almost always avoids a NEED_SPACE refusal, which would repeat
             # the whole encode. The restart piece before the edit can still
             # overflow it for tiny appends; the retry below handles that.
-            if type(append) is str:
-                try:
-                    hint = len(append.encode())
-                except UnicodeEncodeError:
-                    hint = len(append)
-            else:
-                hint = len(append)
+            if isinstance(append, str):
+                append = append.encode()
+            hint = len(append)
             if hint > len(self._out):
                 self._out = _zeros(hint)
             meta = self._meta
+            encoded = None
+            if self._bulk is not None and hint >= 512:
+                match = _BULK_CUT.search(append, 0, 128)
+                if match is not None:
+                    cut = match.end()
+                    encoded = self._bulk(append[cut:])
             while True:
-                status = _native.edit(handle, revision, remove_bytes, append, self._out, meta)
+                if encoded is None:
+                    status = _native.edit(handle, revision, remove_bytes, append, self._out, meta)
+                else:
+                    status = _native.edit_bulk(handle, revision, remove_bytes, append, cut,
+                                               encoded, self._out, meta)
                 if status != NEED_SPACE:
                     break
                 # The refused edit changed nothing; grow the buffer and repeat it.
@@ -392,6 +437,7 @@ class Session:
             if status != OK:
                 raise IbpeError(status)
             self._handle = None
+            self._bulk = None
             self._out = array('I')
 
     def __enter__(self) -> "Session":

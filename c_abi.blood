@@ -91,15 +91,18 @@ priv fn edit_session(
     revision: u64,
     remove_bytes: u64,
     append: [u8],
+    cut: u64,
+    bulk: [u32],
     mut replacement_out: [u32],
 ) -> Edited {
     try {
         let res = match v {
             .O { bytes, classes } => {
+                if cut != 0 { return refused(STATUS_UNSUPPORTED_PROFILE, 0) }
                 let tok = magi_tokenizer.Tokenizer.from_vocabulary(.O200kBase, bytes[..], classes.clone())?
                 ses.edit_into_tokenizer(tok, revision, remove_bytes, append, mut replacement_out)?
             }
-            .Cl(cl) => match ses.edit_into_fast(cl.view_of(), revision, remove_bytes, append, mut replacement_out)? {
+            .Cl(cl) => match ses.edit_with_bulk(cl.view_of(), revision, remove_bytes, append, cut, bulk, mut replacement_out)? {
                 .Done(r) => r,
                 .ResumeAt(fail_pos) => {
                     // The fast path already encoded the suffix pieces before
@@ -297,12 +300,70 @@ pub fn ibpe_edit(
     mut replacement_out: [u32],
     mut out_meta: [u64],
 ) -> u32 {
+    ibpe_edit_bulk(handle, revision, remove_bytes, append, 0, [], mut replacement_out, mut out_meta)
+}
+
+priv fn ascii_only(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 16 <= b.len() {
+        if !std.simd.u8x16.load_slice(b, i).in_range(0, 127).all() { return false }
+        i += 16
+    }
+    while i < b.len() {
+        if b[i] >= 128 { return false }
+        i += 1
+    }
+    true
+}
+
+// GigaToken 0.11.0 and tiktoken 0.12.0 disagree on some Unicode
+// letter/number classifications. For validated UTF-8, exclude whole blocks
+// containing differences. See evidence/t11/scalars.py for the boundary probe.
+priv fn bulk_compatible(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 { i += 1 }
+        else if c < 224 { i += 2 }
+        else if c < 240 {
+            let d = b[i + 1]
+            if (c == 0xe0 && (d == 0xa2 || d == 0xb1 || d == 0xb3)) ||
+                (c == 0xea && d == 0x9f) { return false }
+            i += 3
+        } else {
+            // Keep the U+1F000..U+1FFFF symbol block. All other
+            // supplementary-plane text takes the reference path.
+            if c != 0xf0 || b[i + 1] != 0x9f { return false }
+            i += 4
+        }
+    }
+    true
+}
+
+// Trusted encoder extension. IDs must be the canonical ordinary cl100k
+// encoding of append[cut..]. Byte equality alone cannot prove canonical BPE.
+@export("ibpe_edit_bulk")
+pub fn ibpe_edit_bulk(
+    handle: u64,
+    revision: u64,
+    remove_bytes: u64,
+    append: [u8],
+    cut: u64,
+    bulk: [u32],
+    mut replacement_out: [u32],
+    mut out_meta: [u64],
+) -> u32 {
     if out_meta.len() < 4 { return STATUS_NEED_SPACE }
-    // Validate UTF-8 without copying the slice.
-    let _ = try {
-        std.text.from_utf8_slice(append)?
-    } catch {
-        std.Malformed { .. } => { return STATUS_INVALID_UTF8 }
+    if (cut == 0) != bulk.is_empty() || cut > append.len() { return STATUS_INTERNAL }
+    let use_bulk = cut != 0
+    // ASCII is valid UTF-8. Avoid materializing a temporary str for it.
+    if !ascii_only(append) {
+        let _ = try {
+            std.bytes.validate_utf8(append)?
+        } catch {
+            std.Malformed { .. } => { return STATUS_INVALID_UTF8 }
+        }
+        if use_bulk && !bulk_compatible(append) { use_bulk = false }
     }
     match std.hot.try_box_claim<AbiSession>(handle) {
         .Busy => STATUS_BUSY,
@@ -310,7 +371,7 @@ pub fn ibpe_edit(
         .Claimed { value } => {
             let AbiSession { ses, vocab } = value
             let edited = std.sync.Shared.with(vocab, |v| {
-                edit_session(mut ses, v, revision, remove_bytes, append, mut replacement_out)
+                edit_session(mut ses, v, revision, remove_bytes, append, if use_bulk { cut } else { 0 }, bulk, mut replacement_out)
             })
             let restored = AbiSession { ses, vocab }
             std.hot.box_put<AbiSession>(handle, move restored)
