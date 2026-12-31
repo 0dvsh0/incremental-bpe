@@ -54,9 +54,18 @@ A suffix replacement can change a token that began before the edit. Always use t
 
 ## Benchmarks
 
-Measured on Linux x86-64 (WSL2 Ubuntu 24.04, Intel Core i3-12100F), Blood 0.0.27, CPython 3.12.3, single-threaded, over a held-out workload (seed `20261231`, 63,000 edits, 9 traces; `coding_*` synthetic, `real_*` CPython stdlib source). Five alternating runs per configuration; cells are medians across runs and improvements are paired within each run (`1 − candidate / baseline`). Correctness is checked before timing — **0 mismatches** across the 63,000-edit replay and 100,000-edit campaigns per profile. Tables cover `cl100k_base` ordinary encoding; `o200k_base` is correctness-tested but not in these performance tables. Reproduce a comparison with the commands in [CONTRIBUTING.md](CONTRIBUTING.md#reproduce-a-cached-comparison) and `python scripts/pilot.py`.
+Benchmarks use ordinary `cl100k_base` on Linux x86-64 (WSL2 Ubuntu 24.04, Intel Core i3-12100F), with Blood 0.0.27, CPython 3.12.3 and one client. The workload includes synthetic coding text and CPython standard library source. Each table compares runs within the same test protocol. For replay commands, see [CONTRIBUTING.md](CONTRIBUTING.md#reproduce-a-cached-comparison).
 
-**Headline:** at 1 MiB, a single-edit update is **99.8% lower p95 than full re-encoding** with GigaToken, and **25–34% lower p95 than a 512-byte prefix cache** over GigaToken. The cache wins when requests group many edits (see below) — measure your own request shape before switching.
+### Grouped revisions on main
+
+With the [opt-in hybrid mode](#optional-grouped-edits-on-main), incremental-bpe used less CPU in **all 48 paired runs** against the original GigaToken prefix cache across the two traces and three cache sizes. The 512-byte results below cover 20 edits per request, a 1 MiB starting document and 200 requests per run.
+
+| Workload | Blood + GigaToken | 512-byte GigaToken cache | Mean CPU reduction |
+| --- | ---: | ---: | ---: |
+| CPython source | 20.72 µs | 25.69 µs | **18.7%** |
+| Synthetic coding | 39.17 µs | 63.15 µs | **38.2%** |
+
+Times are medians of run means. Reductions are paired medians over eight runs with alternating provider order. Standalone Blood still trailed the cache on grouped requests. The hybrid advantage was smaller under several other test conditions, including a sequential CPython replay with 3.9% less mean CPU and 2.1% higher p95 CPU. [Full matrix](evidence/t11/matrix.md) · [Methods and verification](evidence/t11/README.md)
 
 ### Python update latency vs. full re-encoding
 
@@ -76,7 +85,7 @@ At the native layer (same Blood encoder, patch vs. full encode + diff, independe
 
 ### Vs. a prefix cache (released v0.2.0 wheel)
 
-Full re-encoding is not the bar a production system has to beat — a cached tokenizer is. The downloaded v0.2.0 wheel was compared against an experimental 512-byte-spaced prefix cache over GigaToken (negative means the candidate is slower):
+The published v0.2.0 wheel was measured against a 512-byte prefix cache over GigaToken. Values and paired reductions are medians across five alternating runs.
 
 | 1 MiB workload and request shape | incremental-bpe | Control | Paired reduction |
 | --- | ---: | ---: | ---: |
@@ -84,27 +93,32 @@ Full re-encoding is not the bar a production system has to beat — a cached tok
 | CPython source, single edit p95 vs. cached | 8.23 µs | 10.63 µs (cache) | **+25.49%** |
 | CPython source, full-transcript frontend CPU/turn vs. full encode | 2.178 ms | 4.490 ms (full GigaToken) | **+51.18%** |
 | CPython source, full-transcript frontend CPU/turn vs. cached | 2.178 ms | 2.198 ms (cache) | +1.24% — parity |
-| CPython source, grouped revision CPU (20 edits/request) vs. cached | 58.80 µs | 38.55 µs (cache) | **−50.40% — cache wins** |
-| Synthetic, grouped revision CPU (20 edits/request) vs. cached | 157.99 µs | 87.52 µs (cache) | **−81.41% — cache wins** |
+
+<details>
+<summary>Historical grouped results for the released v0.2.0 wheel</summary>
+
+These are the original sequential measurements for 20 edits per request, with a full digest check after every turn. See [the source build results](#grouped-revisions-on-main) for the opt-in hybrid under its measured protocols.
+
+| 1 MiB workload | v0.2.0 wheel | 512-byte GigaToken cache | Paired CPU reduction |
+| --- | ---: | ---: | ---: |
+| CPython source | 58.80 µs | 38.55 µs | **−50.40%** |
+| Synthetic coding | 157.99 µs | 87.52 µs | **−81.41%** |
+
+</details>
 
 ### Caveats
 
 - Best fit: long, warm sessions (≥64 KiB) that currently re-encode the whole prompt per edit. Short prompts are at parity; use stateless encoding there.
-- **Keep an existing prefix cache when requests group many edits** (20 edits per JSON request here): the cache was 1.5–1.8× faster on turn CPU in that shape.
 - Difficult inputs fall back to a full rescan — single huge words, long whitespace runs, periodic text — and the incremental overhead can then make it slower than a plain full encode at the native layer.
 - State has a cost: measured session memory was 5.3–8.0× the initial text size (≈5.6–8.4 MB per 1 MiB session). Use `max_bytes`, `compact()`, or an isolated session (below) where the OS must reclaim memory on close.
 - Correctness behind the timing: 100,000 valid campaign edits plus 342 invalid cuts and 342 stale revisions per profile, 0 mismatches; hosted CI on CPython 3.11–3.14 across Windows x64, macOS Apple Silicon, Linux x86-64 and ARM64.
 
-### Grouped-edit fix (after v0.2.0, on `main`)
+<details>
+<summary>Standalone Blood improvements after v0.2.0</summary>
 
-The grouped-edit rows above exposed three avoidable defects, now fixed on `main` for the next release (v0.2.0 wheels do not contain the fix):
+The native encoder now handles pieces up to 128 bytes in its fast path and resumes the general encoder from the first longer piece. The Python and ctypes wrappers size the patch buffer for the append before editing. In the original generic-CPU runs, mean native grouped-edit time fell from 110 to 58 µs on synthetic input and from 32.5 to 20.8 µs on CPython source. Both 100,000-edit correctness campaigns passed.
 
-- The fast path used to abandon the whole suffix to the general encoder at the first piece over 24 bytes — on grouped coding turns that was **every** turn. It now encodes pieces up to 128 bytes on the fast path and *resumes* the general encoder from the first longer piece instead of re-encoding completed pieces.
-- The Python and ctypes wrappers now size the replacement buffer to the append up front, instead of a 256-ID buffer that forced a refused first edit and a full re-encode on the first large edit of a session.
-
-In the original generic-CPU runs, mean native grouped-edit time fell from 110 to 58 µs on `coding_1m` and from 32.5 to 20.8 µs on `real_1m`. Both 100,000-edit correctness campaigns passed.
-
-The two Python controls answer different questions. The interleaved comparison reported about 43% lower grouped CPU against a prefix cache that calls `Engine.encode` for each chunk. Each call includes starting and closing a native session. Against the GigaToken-backed cache, the sequential comparison still used 57% more CPU on synthetic edits and 24% more on CPython source. Neither comparison isolates raw encoder speed. Keep a deployed GigaToken cache for batched requests until representative replay supports a switch. Sending 20 individual requests changes total transport and parsing costs.
+</details>
 
 ### Optional grouped edits on main
 
@@ -124,7 +138,7 @@ with Engine(backend="blood", bulk_vocab=os.environ["IBPE_TIKTOKEN_FILE"]) as eng
 
 For appends of at least 512 bytes, the adapter looks for a safe split near the beginning and sends the rest to GigaToken in one call. Blood handles the join with the old document, validates the edit and commits the patch with sparse restart points. Inputs without a suitable split and Unicode ranges with known tokenizer disagreements take the Blood path. Small edits also run in Blood. Marker-enabled sessions, portable Python, full re-encoding and o200k do not support this option.
 
-In a local Linux x86-64 replay of 20 edits per request, the hybrid saved 38.2% mean CPU on synthetic coding text and 18.7% on CPython source against the 512-byte GigaToken cache. The eight-run paired medians cover warm sessions with alternating provider order and 200 revisioned requests per run. A separate sequential run with a digest after every turn showed only 3.9% lower source CPU and 2.1% higher source p95. The standalone Blood path remained slower on grouped edits. One engine serializes access to its shared GigaToken encoder. Concurrent throughput has yet to be measured. The benchmark data, correctness checks and replay commands are in the [grouped-edit evaluation](evidence/t11/README.md).
+One engine serializes access to its shared GigaToken encoder. The [grouped benchmarks](#grouped-revisions-on-main) measure single-client CPU.
 
 The optional C entry point `ibpe_edit_bulk` accepts **trusted canonical token IDs only**. It checks the cut, ID range and aggregate byte length when consuming the supplied span. It cannot certify that the IDs are the correct BPE encoding of the bytes. Use `ibpe_edit` for untrusted input. Never take token IDs for the bulk call from an external client.
 
