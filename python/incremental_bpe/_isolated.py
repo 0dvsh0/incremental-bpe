@@ -63,7 +63,9 @@ class IsolatedSession(Session):
         child = self._child
         try:
             child.stdin.close()
-        except BrokenPipeError:
+        except OSError:
+            # A terminated worker can report EINVAL on a buffered pipe flush
+            # on Windows. Always close the read end and reap the child.
             pass
         child.stdout.close()
         try:
